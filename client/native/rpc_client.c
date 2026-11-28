@@ -7,13 +7,15 @@
 
 #include "../../shared/mpnet.h"
 #include "../../shared/reliable.h"
+#include "crash.h"
 #include "game.h"
+#include "../../shared/skins.h"
 
 #define MAX_MARKERS     512
 #define MAX_BLIPS       20      /* the game has 32 blip slots in total */
 #define BLIP_RANGE      450.f
 #define UI_QUEUE        8
-#define UI_LEN          1400
+#define UI_LEN          1600
 
 typedef struct {
     int     used;
@@ -41,6 +43,9 @@ static int      g_dead;              /* local player is dead: DEATH sent */
 static void    *g_spawn_ped;         /* ped we reported RPC_C_SPAWN for */
 
 static int      g_init;
+static int      g_skin_want = -1;     /* from the server */
+static int      g_skin_cur;           /* worn now (0 = the game's own Claude) */
+static void    *g_skin_ped;           /* ped g_skin_cur applies to */
 
 static char     g_ui[UI_QUEUE][UI_LEN];
 static int      g_ui_head, g_ui_n;
@@ -160,6 +165,12 @@ void rpcc_on_rpc(const uint8_t *d, size_t len)
         g_health[1] = rpc_rf32(&r);
         g_health_pending = !r.err;
         break;
+    case RPC_S_SKIN: {
+        int id = rpc_ru16(&r);
+        if (!r.err && id < MP_SKIN_COUNT)
+            g_skin_want = id;
+        break;
+    }
     case RPC_S_WANTED:
         g_wanted = rpc_ru8(&r);
         g_wanted_pending = !r.err;
@@ -220,6 +231,7 @@ void rpcc_on_session(int started)
     g_money_set = g_pos_pending = g_health_pending = g_wanted_pending = g_spawn_set = 0;
     g_dead = 0;
     g_spawn_ped = NULL;
+    g_skin_want = -1;
     g_ui_n = 0;
 }
 
@@ -322,6 +334,58 @@ static void check_markers(const float *me)
     }
 }
 
+/* 3D cylinders: the game only draws them for contact-point blips, so place them
+ * ourselves every frame (before the render, from the CGame::Process hook) */
+static void place_3d_markers(const float *me)
+{
+    static const uint8_t COLORS[5][3] = {
+        {255, 60, 60}, {60, 220, 90}, {60, 140, 255}, {240, 240, 240}, {255, 200, 40}};
+    for (int i = 0; i < MAX_MARKERS; i++) {
+        marker_t *m = &g_m[i];
+        if (!m->used || !m->ground_known || (m->flags & MARKER_FLAG_NO_3D))
+            continue;
+        float dx = m->x - me[0], dy = m->y - me[1];
+        if (dx * dx + dy * dy > 150.f * 150.f)
+            continue;
+        const uint8_t *c = COLORS[m->color < 5 ? m->color : 4];
+        float pos[3] = {m->x, m->y, m->z};
+        float size = m->radius > 0.5f ? m->radius * 1.3f : 2.0f;
+        G.C3dMarkers_PlaceMarkerSet(0x4D500000u | (uint32_t)i, MARKERTYPE_CYLINDER, pos, size,
+                                    c[0], c[1], c[2], 160, 0x400, 0.2f, 0);
+    }
+}
+
+int rpcc_local_skin(void)
+{
+    return g_skin_cur >= 0 ? g_skin_cur : 0;
+}
+
+/* what CPed::Undress + Dress do in the game: drop the clump, load the dff by
+ * name into the player model slot, re-create the clump */
+static void apply_local_skin(void *ped, int id)
+{
+    const char *dff = MP_SKINS[id].dff;
+    void **vt = *(void ***)ped;      /* the vptr points past offset-to-top and typeinfo */
+    void (*delete_rw)(void *) = (void (*)(void *))vt[VSLOT_DELETERWOBJECT];
+    void (*set_model)(void *, unsigned) = (void (*)(void *, unsigned))vt[VSLOT_SETMODELINDEX];
+    STAGE("skin");
+    G.CWorld_Remove(ped);
+    delete_rw(ped);
+    G.CStreaming_RequestSpecialModel(MI_PLAYER, dff, STREAMFLAGS_KEEP);
+    G.CStreaming_LoadAllRequestedModels(0);
+    if (!model_loaded(MI_PLAYER)) {
+        /* unknown dff: go back to Claude rather than create a clump from nothing */
+        G.CStreaming_RequestSpecialModel(MI_PLAYER, "player", STREAMFLAGS_KEEP);
+        G.CStreaming_LoadAllRequestedModels(0);
+        id = 0;
+    }
+    set_model(ped, MI_PLAYER);
+    G.CWorld_Add(ped);
+    g_skin_cur = id;
+    g_skin_ped = ped;
+    STAGE("game");
+}
+
 void rpcc_frame(void *ped, uint64_t now)
 {
     static uint64_t next_blips;
@@ -346,6 +410,13 @@ void rpcc_frame(void *ped, uint64_t now)
     }
     if (dead)
         return;
+
+    if (g_skin_ped != ped) {                 /* new player ped: re-apply whatever we want */
+        g_skin_ped = ped;
+        g_skin_cur = -2;
+    }
+    if (g_skin_want >= 0 && g_skin_want != g_skin_cur && !FLD(ped, OFF_PED_INVEHICLE, uint8_t))
+        apply_local_skin(ped, g_skin_want);
 
     if (g_money_set) {
         uint8_t *pi = G.CWorld_Players + *G.CWorld_PlayerInFocus * PLAYERINFO_STRIDE;
@@ -379,6 +450,7 @@ void rpcc_frame(void *ped, uint64_t now)
         G.CPlayerPed_SetWantedLevel(ped, g_wanted);
     }
     check_markers(me);
+    place_3d_markers(me);
     if (g_blips_dirty || now >= next_blips) {
         g_blips_dirty = 0;
         next_blips = now + 1000;

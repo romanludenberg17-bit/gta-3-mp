@@ -28,6 +28,7 @@
 #include "crash.h"
 #include "game.h"
 #include "rpc_client.h"
+#include "../../shared/skins.h"
 #include "../../shared/mpnet.h"
 
 #ifndef GTA3MP_JUMP_SLOT
@@ -169,6 +170,10 @@ static int game_resolve(void)
     RESOLVE(CRadar_ClearBlip, "_ZN6CRadar9ClearBlipEi");
     RESOLVE(CRadar_SetBlipSprite, "_ZN6CRadar13SetBlipSpriteEii");
     RESOLVE(CRestart_OverrideNextRestart, "_ZN8CRestart19OverrideNextRestartERK7CVectorf");
+    RESOLVE(C3dMarkers_PlaceMarkerSet, "_ZN10C3dMarkers14PlaceMarkerSetEjtR7CVectorfhhhhtfs");
+    RESOLVE(CSprite2d_DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
+    RESOLVE(CStreaming_RequestSpecialModel, "_ZN10CStreaming19RequestSpecialModelEiPKci");
+    RESOLVE(CStreaming_ms_aInfoForModel, "_ZN10CStreaming16ms_aInfoForModelE");
     RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
     g_ped_pool = dlsym(g_r1, "_ZN6CPools11ms_pPedPoolE");
     if (!g_ped_pool) {
@@ -268,7 +273,8 @@ static int got_hook(const char *sym, void *repl, void **orig)
 /* ------------------------------------------------------------------------ */
 typedef struct {
     void    *ped;
-    uint16_t model;
+    uint16_t model;          /* skin id the ped was created with */
+    int      slot;           /* special slot it holds, or -1 */
     uint64_t retry_at;
 } remote_ped;
 
@@ -308,12 +314,65 @@ static int ped_alive(void *p)
     return *(void **)p == (void *)&g_remote_vtbl[2];
 }
 
-static uint16_t sanitize_model(uint16_t m)
+/* ---- remote skins -------------------------------------------------------
+ * regular ped skins stream by model index; special characters are loaded by
+ * name into the 4 special slots (models 26..29), shared by refcount */
+static struct {
+    char name[24];
+    int  refs;
+} g_slot[4];
+
+static int load_model(int mi)
 {
-    /* GTA III ped models are 0..89; 26..29 are script-loaded special chars */
-    if (m > 89 || (m >= 26 && m <= 29))
-        return 0;
-    return m;
+    if (!model_loaded(mi)) {
+        G.CStreaming_RequestModel(mi, STREAMFLAGS_KEEP);
+        G.CStreaming_LoadAllRequestedModels(0);
+    }
+    return model_loaded(mi);
+}
+
+/* model index to show `skin` with; *slot = special slot taken (or -1) */
+static int skin_acquire(int skin, int *slot)
+{
+    *slot = -1;
+    if (skin < 0 || skin >= MP_SKIN_COUNT)
+        skin = MP_SKIN_FALLBACK;
+    const mp_skin *k = &MP_SKINS[skin];
+    if (k->model >= 0) {
+        if (load_model(k->model))
+            return k->model;
+    } else {
+        for (int i = 0; i < 4; i++) {
+            if (g_slot[i].refs > 0 && !strcmp(g_slot[i].name, k->dff)) {
+                g_slot[i].refs++;
+                *slot = i;
+                return MI_SPECIAL01 + i;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            if (g_slot[i].refs == 0) {
+                G.CStreaming_RequestSpecialModel(MI_SPECIAL01 + i, k->dff, STREAMFLAGS_KEEP);
+                G.CStreaming_LoadAllRequestedModels(0);
+                if (!model_loaded(MI_SPECIAL01 + i)) {
+                    mp_log("special skin '%s' did not load", k->dff);
+                    break;
+                }
+                snprintf(g_slot[i].name, sizeof g_slot[i].name, "%s", k->dff);
+                g_slot[i].refs = 1;
+                *slot = i;
+                return MI_SPECIAL01 + i;
+            }
+        }
+    }
+    int fb = MP_SKINS[MP_SKIN_FALLBACK].model;
+    load_model(fb);
+    return fb;
+}
+
+static void skin_release(int slot)
+{
+    if (slot >= 0 && slot < 4 && g_slot[slot].refs > 0)
+        g_slot[slot].refs--;
 }
 
 static void despawn(int id)
@@ -323,19 +382,20 @@ static void despawn(int id)
         G.CPopulation_RemovePed(r->ped);
         mp_log("despawned remote %d", id);
     }
+    if (r->ped)
+        skin_release(r->slot);
     r->ped = NULL;
+    r->slot = -1;
 }
 
 static void spawn(int id, const mpn_remote_t *m, uint64_t now)
 {
     remote_ped *r = &g_rp[id];
-    uint16_t model = sanitize_model(m->st.model);
-    if (model != 0) {
-        G.CStreaming_RequestModel(model, 1);
-        G.CStreaming_LoadAllRequestedModels(0);
-    }
+    int slot;
+    int model = skin_acquire(m->st.model, &slot);
     void *p = G.CPed_new(0x678);
     if (!p) {
+        skin_release(slot);
         mp_log("ped pool full, cannot spawn remote %d", id);
         r->retry_at = now + 2000;
         return;
@@ -351,7 +411,8 @@ static void spawn(int id, const mpn_remote_t *m, uint64_t now)
     G.CWorld_Add(p);
     r->ped = p;
     r->model = m->st.model;
-    mp_log("spawned remote %d '%s' model %u at %.1f %.1f %.1f", id, m->nick, model,
+    r->slot = slot;
+    mp_log("spawned remote %d '%s' skin %u model %d at %.1f %.1f %.1f", id, m->nick, m->st.model, model,
            m->st.pos[0], m->st.pos[1], m->st.pos[2]);
 }
 
@@ -416,7 +477,7 @@ static int build_local_state(mp_state *st)
     int8_t slot = FLD(ped, OFF_PED_CURWEAPON, int8_t);
     if (slot >= 0 && slot < 13)
         st->weapon = (uint8_t)FLD(ped, OFF_PED_WEAPONS + slot * WEAPON_STRIDE, int);
-    st->model = (uint16_t)FLD(ped, OFF_ENT_MODEL, int16_t);
+    st->model = (uint16_t)rpcc_local_skin();
     int ps = FLD(ped, OFF_PED_STATE, int);
     if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD)
         st->flags |= MP_FLAG_DEAD;
@@ -562,7 +623,7 @@ static void mp_frame(void)
         }
         int want = connected && have_local && id != mpn_my_id && m->used && m->has_state &&
                    now - m->t_st < 5000;
-        if (r->ped && (!want || sanitize_model(m->st.model) != sanitize_model(r->model))) {
+        if (r->ped && (!want || m->st.model != r->model)) {
             despawn(id);
             continue;
         }
@@ -669,18 +730,18 @@ static void draw_overlay(void)
     int players = 0;
     for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
         players += mpn_remote[i].used;
-    font_begin(0.8f, rgba(255, 200, 80, 255));
-    G.CFont_SetCentreOff();
-    G.CFont_SetJustifyOff();
-    G.CFont_SetWrapx(W);
+    /* small, at the bottom centre: out of the way of the radar and the HUD */
+    font_begin(0.62f, rgba(230, 230, 230, 200));
+    G.CFont_SetCentreOn();
+    G.CFont_SetCentreSize(W);
     if (mpn_status() == MPN_CONNECTED)
-        snprintf(line, sizeof line, "GTA3MP %s  |  %s  |  %d online", GTA3MP_VERSION,
+        snprintf(line, sizeof line, "GTA3MP %s  -  %s  -  %d online", GTA3MP_VERSION,
                  mpn_server_name, players);
     else if (mpn_status() == MPN_KICKED)
-        snprintf(line, sizeof line, "GTA3MP %s  |  kicked: %s", GTA3MP_VERSION, mpn_kick_reason);
+        snprintf(line, sizeof line, "GTA3MP %s  -  kicked: %s", GTA3MP_VERSION, mpn_kick_reason);
     else
-        snprintf(line, sizeof line, "GTA3MP %s  |  %s", GTA3MP_VERSION, mpn_status_text());
-    draw_text(W * 0.01f, H * 0.005f, line);
+        snprintf(line, sizeof line, "GTA3MP %s  -  %s", GTA3MP_VERSION, mpn_status_text());
+    draw_text(W * 0.5f, H * 0.962f, line);
 
     /* the server does not answer: most often the external IP is used from the same Wi-Fi */
     static int last_status = -1;
@@ -690,18 +751,20 @@ static void draw_overlay(void)
         status_since = now;
     }
     if ((last_status == MPN_CONNECTING || last_status == MPN_LOST) && now - status_since > 8000) {
-        font_begin(0.7f, rgba(255, 140, 140, 255));
+        font_begin(0.62f, rgba(255, 140, 140, 255));
+        G.CFont_SetCentreOn();
+        G.CFont_SetCentreSize(W);
         snprintf(line, sizeof line,
                  mpn_rx_count == 0
                      ? "No answer from the server (sent %u, received %u). Same Wi-Fi as the server "
                        "PC? Use its LAN IP 192.168.x.x"
                      : "Server packets arrive but no welcome (sent %u, received %u): update the server",
                  mpn_tx_count, mpn_rx_count);
-        draw_text(W * 0.01f, H * 0.005f + H / 448.f * g_text_scale * 11.f, line);
+        draw_text(W * 0.5f, H * 0.962f - H / 448.f * g_text_scale * 10.f, line);
     }
 
-    /* nametags */
-    font_begin(0.9f, rgba(255, 255, 255, 255));
+    /* nametags: "Nick (id)" with health / armour bars underneath */
+    font_begin(0.75f, rgba(255, 255, 255, 255));
     G.CFont_SetCentreOn();
     G.CFont_SetCentreSize(W);
     for (int id = 0; id < GTA3MP_MAX_PLAYERS; id++) {
@@ -717,8 +780,25 @@ static void draw_overlay(void)
         if (out.z <= 0.5f || out.z > 80.f)
             continue;
         const mpn_remote_t *m = &mpn_remote[id];
-        snprintf(line, sizeof line, "%s (%d) [%u]", m->nick, id, m->st.health);
+        snprintf(line, sizeof line, "%s (%d)", m->nick, id);
         draw_text(out.x, out.y, line);
+        float bw = W * 0.045f, bh = H * 0.007f, bx = out.x - bw / 2;
+        float by = out.y + H / 448.f * g_text_scale * 9.5f;
+        float hp = m->st.health > 100 ? 1.f : m->st.health / 100.f;
+        uint32_t back = rgba(0, 0, 0, 170), fill = rgba(200, 40, 40, 230);
+        float r1[4] = RECT(bx - 1, by - 1, bx + bw + 1, by + bh + 1);
+        float r2[4] = RECT(bx, by, bx + bw * hp, by + bh);
+        G.CSprite2d_DrawRect(r1, &back);
+        G.CSprite2d_DrawRect(r2, &fill);
+        if (m->st.armour > 0) {
+            float ar = m->st.armour > 100 ? 1.f : m->st.armour / 100.f;
+            uint32_t grey = rgba(220, 220, 220, 230);
+            float ay = by + bh + 2;
+            float r3[4] = RECT(bx - 1, ay - 1, bx + bw + 1, ay + bh + 1);
+            float r4[4] = RECT(bx, ay, bx + bw * ar, ay + bh);
+            G.CSprite2d_DrawRect(r3, &back);
+            G.CSprite2d_DrawRect(r4, &grey);
+        }
     }
     G.CFont_PopState();
     STAGE("game");
@@ -879,7 +959,7 @@ static void default_files_dir(char *out, size_t cap)
 JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativePollUi(JNIEnv *env, jclass cls)
 {
     (void)cls;
-    static char ev[1400];
+    static char ev[1600];
     pthread_mutex_lock(&g_tick_mu);
     int have = rpcc_poll_ui(ev, sizeof ev);
     pthread_mutex_unlock(&g_tick_mu);

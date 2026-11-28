@@ -138,7 +138,34 @@ typedef struct {
     void   (*CRadar_ClearBlip)(int handle);
     void   (*CRadar_SetBlipSprite)(int handle, int sprite);
     void   (*CRestart_OverrideNextRestart)(const float *pos, float heading);
+    /* id, type (4 = cylinder, as CRadar::Draw3dMarkers uses for contact points), CVector&,
+     * size, r, g, b, a, pulse period, pulse fraction, rotate rate */
+    void   (*C3dMarkers_PlaceMarkerSet)(uint32_t id, uint16_t type, float *pos, float size,
+                                        uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                                        uint16_t pulse_period, float pulse_fraction, short rotate);
+    void   (*CSprite2d_DrawRect)(const float *rect, const uint32_t *rgba);  /* CRect const&, CRGBA const& */
+    /* skins: loads a dff by name into model slot `mi` (removes the old model first) */
+    void   (*CStreaming_RequestSpecialModel)(int mi, const char *name, int flags);
+    uint8_t *CStreaming_ms_aInfoForModel;       /* CStreamingInfo[], stride 0x20 */
 } game_fns;
+
+#define VSLOT_SETMODELINDEX   4
+#define VSLOT_DELETERWOBJECT  7
+#define MI_PLAYER             0
+#define MI_SPECIAL01          26   /* 26..29: special character slots */
+#define STREAMINFO_STRIDE     0x20 /* CStreaming::HasSpecialCharLoaded: add x8,x9,x8,lsl #5 */
+#define STREAMINFO_LOADSTATE  0x10 /* ... ldrb w8,[x8,#0x350] = (26*0x20) + 0x10; 1 = loaded */
+#define STREAMFLAGS_KEEP      3    /* DONT_REMOVE | SCRIPTOWNED */
+
+static inline int model_loaded(int mi)
+{
+    extern game_fns G;
+    return G.CStreaming_ms_aInfoForModel[mi * STREAMINFO_STRIDE + STREAMINFO_LOADSTATE] == 1;
+}
+
+#define MARKERTYPE_CYLINDER 4
+/* CRect memory order (CRect::CRect(l,t,r,b): stp s0,s3,[x0]; stp s2,s1,[x0,#8]) */
+#define RECT(l, t, r, b) {(l), (b), (r), (t)}
 
 #define OFF_PI_MONEY        0xd0   /* CPlayerInfo::Process: str w9,[x19,#0xd0] */
 #define OFF_PI_MONEY_SHOWN  0xd4   /* CHud::Draw prints [+0xd4] with "$%08d" */

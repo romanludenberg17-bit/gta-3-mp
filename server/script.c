@@ -7,6 +7,7 @@
  *   SetPlayerMoney(id, amount)              SetPlayerPos(id, x, y, z, heading)
  *   SetPlayerHealth(id, health, armour)     SetPlayerSpawn(id, x, y, z, heading)
  *   SetPlayerWanted(id, level)              GameText(id, text, ms, style)  (id -1 = all)
+ *   SetPlayerSkin(id, skin)                 GetPlayerSkin(id) -> skin id (shared/skins.h)
  *   CreateMarker(id, x, y, z, radius, color, sprite, flags)   DestroyMarker(id)   (0..399, everyone)
  *   SetPlayerMarker(playerid, id, x, y, z, radius, color, sprite, flags)  (400..511, one player)
  *   RemovePlayerMarker(playerid, id)        (z <= -99: the client finds the ground)
@@ -167,6 +168,24 @@ static int l_SetPlayerWanted(lua_State *l)
     rpc_u8(&w, (uint8_t)luaL_checkinteger(l, 2));
     srv_rpc(pid(l, 1), w.buf, w.n);
     return 0;
+}
+
+static int l_SetPlayerSkin(lua_State *l)
+{
+    rpc_w w;
+    rpc_begin(&w, RPC_S_SKIN);
+    rpc_u16(&w, (uint16_t)luaL_checkinteger(l, 2));
+    srv_rpc(pid(l, 1), w.buf, w.n);
+    return 0;
+}
+
+static int l_GetPlayerSkin(lua_State *l)
+{
+    const mp_state *s = srv_state(pid(l, 1));
+    if (!s)
+        return 0;
+    lua_pushinteger(l, s->model);
+    return 1;
 }
 
 static int l_GameText(lua_State *l)
@@ -330,6 +349,8 @@ static const luaL_Reg NATIVES[] = {
     {"SetPlayerHealth", l_SetPlayerHealth},
     {"SetPlayerWanted", l_SetPlayerWanted},
     {"GameText", l_GameText},
+    {"SetPlayerSkin", l_SetPlayerSkin},
+    {"GetPlayerSkin", l_GetPlayerSkin},
     {"CreateMarker", l_CreateMarker},
     {"DestroyMarker", l_DestroyMarker},
     {"SetPlayerMarker", l_SetPlayerMarker},

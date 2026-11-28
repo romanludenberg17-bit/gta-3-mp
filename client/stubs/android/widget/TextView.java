@@ -11,4 +11,8 @@ public class TextView extends android.view.View {
     public void setShadowLayer(float radius, float dx, float dy, int color) { throw new RuntimeException(); }
     public void setGravity(int gravity) { throw new RuntimeException(); }
     public void setMaxLines(int n) { throw new RuntimeException(); }
+    public void setTypeface(android.graphics.Typeface tf) { throw new RuntimeException(); }
+    public void setHintTextColor(int c) { throw new RuntimeException(); }
+    public void setLineSpacing(float add, float mult) { throw new RuntimeException(); }
+    public void setMaxWidth(int px) { throw new RuntimeException(); }
 }

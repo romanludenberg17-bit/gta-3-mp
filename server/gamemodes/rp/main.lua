@@ -3,6 +3,7 @@
 -- Data lives in gamemodes/rp/data/*.lua (plain Lua tables, safe to edit while the server is off).
 
 local util = require("util")
+local SKINS = require("skins")
 local C = util.COLOR
 
 -- ======================================================================
@@ -13,7 +14,7 @@ local CFG = {
     payday_minutes = 15,
     house_tax = 50,                -- per PayDay
     sell_back = 0.7,               -- the state buys houses/businesses back at 70%
-    max_login_tries = 3,
+    cheap_skins = { 1, 2, 3, 4 },  -- a new player gets one of these (never Claude)
     spawn = { x = 1144.25, y = -596.875, z = 13.875, h = 90 },   -- Portland hospital (main.scm)
 }
 
@@ -36,6 +37,7 @@ local BIZ_TYPES = {
     spray   = { title = "Автомастерская",  income = 350, items = { { "Сбросить розыск", 250, "wanted", 0 } } },
     ammo    = { title = "Оружейный",       income = 500, items = { { "Бронежилет (100)", 300, "armour", 100 } } },
     bomb    = { title = "Мастерская",      income = 450, items = { { "Бронежилет (50)", 150, "armour", 50 } } },
+    clothes = { title = "Магазин одежды",  income = 600, items = {} },      -- sells skins
 }
 
 local DEFAULT_BUSINESSES = {
@@ -44,6 +46,7 @@ local DEFAULT_BUSINESSES = {
     { type = "spray", x = 925.0,   y = -359.5,  z = 11.0,   price = 80000,  name = "Pay'n'Spray Портленд" },
     { type = "ammo",  x = 879.19,  y = -810.0,  z = -100,   price = 150000, name = "Ammu-Nation Чайна-таун" },
     { type = "bomb",  x = 1282.0,  y = -104.0,  z = -100,   price = 100000, name = "Мастерская 8-Болла" },
+    { type = "clothes", x = 1132.0, y = -590.0, z = -100,   price = 200000, name = "Магазин одежды у больницы" },
 }
 
 local GANGS = {
@@ -68,6 +71,7 @@ local JOB = {
 -- marker id ranges (global markers are 0..399, per-player 400..511)
 local M_JOB, M_HOUSE, M_BIZ, M_GANG, M_DELIVERY = 50, 100, 200, 300, 400
 local SPRITE_SAVE, SPRITE_WEAPON, SPRITE_SPRAY, SPRITE_BOMB = 17, 20, 18, 2
+local M_GPS = 401
 
 -- dialog ids
 local D = {
@@ -75,6 +79,7 @@ local D = {
     HOUSE_BUY = 20, HOUSE_MENU = 21, BIZ_BUY = 30, BIZ_MENU = 31, BIZ_SHOP = 32,
     GANG_JOIN = 40, GANG_MENU = 41, GANG_DEPOSIT = 42, GANG_WITHDRAW = 43,
     JOB = 50, SPAWN = 60, NONE = 99,
+    SKIN_SHOP = 70, SKIN_BUY = 71, WARDROBE = 72, SKIN_CAT = 73, GPS = 80, GPS_LIST = 81,
 }
 
 -- ======================================================================
@@ -92,6 +97,14 @@ if not businesses then
     businesses = {}
     for i, b in ipairs(DEFAULT_BUSINESSES) do
         businesses[i] = { type = b.type, x = b.x, y = b.y, z = b.z, price = b.price, name = b.name, cash = 0 }
+    end
+end
+for _, def in ipairs(DEFAULT_BUSINESSES) do          -- shops added in later versions
+    local found = false
+    for _, b in ipairs(businesses) do if b.name == def.name then found = true end end
+    if not found then
+        businesses[#businesses + 1] = { type = def.type, x = def.x, y = def.y, z = def.z,
+                                        price = def.price, name = def.name, cash = 0 }
     end
 end
 for _, g in ipairs(GANGS) do gangdata[g.key] = gangdata[g.key] or { bank = 0, leader = nil } end
@@ -170,17 +183,22 @@ local function show_login(id)
     local name = GetPlayerName(id)
     if accounts[name] then
         ShowPlayerDialog(id, D.LOGIN, 3, "Вход",
-            "Добро пожаловать обратно, " .. name .. "!\n\nВведите пароль от аккаунта:", "Войти", "Выход")
+            "Добро пожаловать обратно, " .. name .. "!\n\nВведите пароль от аккаунта:", "Войти", "")
     else
         ShowPlayerDialog(id, D.REGISTER, 3, "Регистрация",
             "Аккаунт " .. name .. " не зарегистрирован.\n\nПридумайте пароль (от 4 символов):",
-            "Создать", "Выход")
+            "Создать", "")
     end
 end
 
 local function after_login(id, new)
     local a = acc(id)
     a.last_ip = GetPlayerIP(id)
+    if a.skin == nil then                          -- accounts from 0.2.0
+        a.skin = CFG.cheap_skins[math.random(#CFG.cheap_skins)]
+        a.skins = { [a.skin] = true }
+    end
+    SetPlayerSkin(id, a.skin)
     SetPlayerMoney(id, a.money)
     apply_spawn(id, a.spawn ~= nil and a.spawn ~= "hospital")
     local g = gang_of(a)
@@ -204,12 +222,9 @@ local function do_login(id, password)
         return
     end
     p.tries = p.tries + 1
-    if p.tries >= CFG.max_login_tries then
-        Kick(id, "Неверный пароль")
-        return
-    end
-    util.err(id, "Неверный пароль. Осталось попыток: " .. (CFG.max_login_tries - p.tries))
-    show_login(id)
+    util.err(id, "Неверный пароль. Попробуйте ещё раз.")
+    -- no kick: just ask again (a short pause slows down password guessing)
+    util.after(math.min(p.tries, 5) * 1000, function() if P[id] == p and not p.logged then show_login(id) end end)
 end
 
 local function do_register(id, password)
@@ -225,6 +240,9 @@ local function do_register(id, password)
         money = CFG.start_money, bank = 0, admin = 0, minutes = 0,
         spawn = "hospital", job_skill = 0, deliveries = 0, created = os.date("%Y-%m-%d"),
     }
+    local start = CFG.cheap_skins[math.random(#CFG.cheap_skins)]
+    accounts[p.name].skin = start
+    accounts[p.name].skins = { [start] = true }
     util.dirty("accounts")
     p.logged, p.acc = true, accounts[p.name]
     print(p.name .. " registered")
@@ -295,8 +313,97 @@ local function biz_info(i)
         b.name, t.title, util.money(b.price), util.money(t.income), b.owner or "нет — продаётся")
 end
 
+-- ======================================================================
+-- skins (clothes shop + wardrobe)
+-- ======================================================================
+local function skin_title(sid) return SKINS[sid] and SKINS[sid][1] or ("Скин " .. sid) end
+
+local skin_order = {}
+for sid in pairs(SKINS) do skin_order[#skin_order + 1] = sid end
+table.sort(skin_order, function(a, b) return SKINS[a][2] < SKINS[b][2] or (SKINS[a][2] == SKINS[b][2] and a < b) end)
+
+local SKIN_CATS = {
+    { "👟  Повседневная одежда", function(sid) return sid >= 1 and sid <= 5 or sid == 20 or sid == 21 end },
+    { "🔫  Банды",               function(sid) return sid >= 6 and sid <= 19 end },
+    { "🚓  Службы и охрана",     function(sid) return sid >= 22 and sid <= 29 end },
+    { "🎭  Персонажи Либерти",   function(sid) return sid >= 30 and SKINS[sid][2] < 150000 end },
+    { "👑  Легенды",             function(sid) return sid == 0 or SKINS[sid][2] >= 150000 end },
+}
+
+local function show_skin_shop(id, biz)
+    local p = P[id]
+    p.ctx = biz
+    local lines = {}
+    for i, c in ipairs(SKIN_CATS) do
+        local lo, hi = math.huge, 0
+        for sid, sk in pairs(SKINS) do
+            if c[2](sid) then lo = math.min(lo, sk[2]); hi = math.max(hi, sk[2]) end
+        end
+        lines[i] = c[1] .. "\t" .. util.money(lo) .. " – " .. util.money(hi)
+    end
+    ShowPlayerDialog(id, D.SKIN_CAT, 2, "👕 Магазин одежды", table.concat(lines, "\n"), "Открыть", "Закрыть")
+end
+
+local function show_skin_category(id, cat)
+    local a = acc(id)
+    local p = P[id]
+    p.skin_cat, p.skin_list = cat, {}
+    local lines = {}
+    for _, sid in ipairs(skin_order) do
+        if SKIN_CATS[cat][2](sid) then
+            local mark = (a.skin == sid and "✔ надето") or (a.skins and a.skins[sid] and "куплено")
+                         or util.money(SKINS[sid][2])
+            lines[#lines + 1] = skin_title(sid) .. "\t" .. mark
+            p.skin_list[#p.skin_list + 1] = sid
+        end
+    end
+    ShowPlayerDialog(id, D.SKIN_SHOP, 2, SKIN_CATS[cat][1], table.concat(lines, "\n"), "Выбрать", "Назад")
+end
+
+local function wear_skin(id, sid)
+    local a = acc(id)
+    a.skin = sid
+    util.dirty("accounts")
+    SetPlayerSkin(id, sid)
+    GameText(id, skin_title(sid), 2500, 1)
+end
+
+local function show_wardrobe(id)
+    local a = acc(id)
+    local p = P[id]
+    p.skin_list = {}
+    local lines = {}
+    for _, sid in ipairs(skin_order) do
+        if a.skins and a.skins[sid] then
+            lines[#lines + 1] = skin_title(sid) .. "\t" .. (a.skin == sid and "✔ надето" or "")
+            p.skin_list[#p.skin_list + 1] = sid
+        end
+    end
+    if #lines == 0 then return util.err(id, "У вас нет одежды. Магазин одежды — у больницы.") end
+    ShowPlayerDialog(id, D.WARDROBE, 2, "👕 Гардероб", table.concat(lines, "\n"), "Надеть", "Закрыть")
+end
+
+local function buy_skin(id, sid)
+    local a = acc(id)
+    local p = P[id]
+    if a.skins and a.skins[sid] then return wear_skin(id, sid) end
+    local price = SKINS[sid][2]
+    if not can_pay(id, price) then return end
+    give_money(id, -price)
+    local b = businesses[p.ctx or 0]
+    if b and b.owner then b.cash = (b.cash or 0) + math.floor(price * 0.3); util.dirty("businesses") end
+    a.skins = a.skins or {}
+    a.skins[sid] = true
+    wear_skin(id, sid)
+    util.msg(id, C.GREEN, "Куплено: " .. skin_title(sid) .. " за " .. util.money(price) .. ". Сменить одежду: /menu → Гардероб")
+    if price >= 100000 then
+        SendClientMessageToAll(C.PURPLE, a.name .. " теперь носит образ «" .. skin_title(sid) .. "»!")
+    end
+end
+
 local function biz_shop(id, i)
     local b = businesses[i]
+    if b.type == "clothes" then return show_skin_shop(id, i) end
     local lines = {}
     for k, it in ipairs(BIZ_TYPES[b.type].items) do lines[k] = it[1] .. " — " .. util.money(it[2]) end
     P[id].ctx = i
@@ -499,6 +606,7 @@ local HELP = [[Основное:
 /me [действие]   /b [текст] — OOC-чат
 /f [текст] — чат банды   /gang — инфо о банде
 /spawn — где появляться после смерти
+/skin — гардероб   /gps — навигатор
 
 Дома и бизнесы: подойдите к зелёной/жёлтой метке.
 Работа курьером: гараж Джоуи в Трентоне (жёлтая метка).
@@ -506,9 +614,67 @@ local HELP = [[Основное:
 Диабло (Хепберн-Хайтс) — красные метки.
 Каждые ]] .. CFG.payday_minutes .. [[ минут — PayDay: зарплата, доход, налоги.]]
 
+local SPAWN_NAMES = { hospital = "больница", house = "дом", gang = "штаб банды" }
+
+local function my_house(a)
+    if a.house and houses[a.house] and houses[a.house].owner == a.name then return houses[a.house], a.house end
+end
+local function my_biz(a)
+    for i, b in ipairs(businesses) do if b.owner == a.name then return b, i end end
+end
+
 local function show_menu(id)
-    ShowPlayerDialog(id, D.MENU, 2, "Меню игрока",
-        "Статистика\nПомощь\nМесто появления\nМоя банда\nРабота курьером (статус)", "Выбрать", "Закрыть")
+    local a = acc(id)
+    local h = my_house(a)
+    local b = my_biz(a)
+    local g = gang_of(a)
+    local items = {
+        "📊  Статистика\t" .. util.money(a.money),
+        "🧭  GPS-навигатор\t",
+        "👕  Гардероб\t" .. skin_title(a.skin or 1),
+        "🏠  Мой дом\t" .. (h and h.name or "нет"),
+        "💼  Мой бизнес\t" .. (b and b.name or "нет"),
+        "👥  Банда\t" .. (g and g.name or "нет"),
+        "📦  Работа курьером\t" .. (P[id].delivery and "на смене" or "—"),
+        "📍  Место появления\t" .. (SPAWN_NAMES[a.spawn or "hospital"] or "больница"),
+        "❓  Помощь\t",
+    }
+    ShowPlayerDialog(id, D.MENU, 2, "Меню игрока", table.concat(items, "\n"), "Выбрать", "Закрыть")
+end
+
+-- GPS: personal marker 401 + a list of places
+local function gps_set(id, name, x, y, z)
+    SetPlayerMarker(id, M_GPS, x, y, z or -100, 2.0, 2, 0, 0)
+    P[id].gps = name
+    GameText(id, "GPS: " .. name, 2500, 1)
+    util.info(id, "Метка GPS: " .. name .. " (синий маркер на радаре)")
+end
+
+local function show_gps(id)
+    ShowPlayerDialog(id, D.GPS, 2, "🧭 GPS-навигатор",
+        "🏠  Дома на продажу\n💼  Бизнесы и магазины\n👥  Штабы банд\n📦  Работа курьером\t" .. "Трентон" ..
+        "\n🏥  Больница\n🚓  Полицейский участок\n❌  Убрать метку", "Выбрать", "Закрыть")
+end
+
+local function show_gps_list(id, cat)
+    local p = P[id]
+    p.gps_items = {}
+    local lines = {}
+    local function add(label, right, x, y, z)
+        lines[#lines + 1] = label .. "\t" .. right
+        p.gps_items[#p.gps_items + 1] = { label, x, y, z }
+    end
+    if cat == 0 then
+        for _, h in ipairs(houses) do
+            if not h.owner then add(h.name or "Дом", util.money(h.price), h.x, h.y, h.z) end
+        end
+    elseif cat == 1 then
+        for _, b in ipairs(businesses) do add(b.name, BIZ_TYPES[b.type].title, b.x, b.y, b.z) end
+    elseif cat == 2 then
+        for _, g in ipairs(GANGS) do add(g.name, "штаб", g.x, g.y, g.z) end
+    end
+    if #lines == 0 then return util.info(id, "Ничего не найдено") end
+    ShowPlayerDialog(id, D.GPS_LIST, 2, "🧭 Куда едем?", table.concat(lines, "\n"), "Проложить", "Назад")
 end
 
 local function show_spawn(id)
@@ -553,6 +719,8 @@ cmds.pay = function(id, args)
     util.msg(to, C.GREEN, acc(id).name .. " передал вам " .. util.money(amount))
 end
 cmds.quitjob = function(id) job_stop(id) end
+cmds.skin = function(id) show_wardrobe(id) end
+cmds.gps = function(id) show_gps(id) end
 
 admin_cmds.ahelp = { 1, function(id)
     ShowPlayerDialog(id, D.NONE, 0, "Команды администратора",
@@ -713,24 +881,66 @@ end
 function OnDialogResponse(id, dialog, response, item, input)
     local p = P[id]
     if not p then return end
-    if dialog == D.LOGIN then
-        if not response then return Kick(id, "Отказ от входа") end
-        return do_login(id, input)
-    elseif dialog == D.REGISTER then
-        if not response then return Kick(id, "Отказ от регистрации") end
+    if dialog == D.LOGIN or dialog == D.REGISTER then
+        if not response then
+            util.info(id, "Без входа в аккаунт играть нельзя.")
+            return util.after(1500, function() if P[id] == p and not p.logged then show_login(id) end end)
+        end
+        if dialog == D.LOGIN then return do_login(id, input) end
         return do_register(id, input)
     end
-    if not p.logged or not response then return end
+    if not p.logged then return end
+    if not response then
+        if dialog == D.GPS_LIST then show_gps(id)
+        elseif dialog == D.SKIN_SHOP then show_skin_shop(id, p.ctx)
+        elseif dialog == D.SKIN_BUY then show_skin_category(id, p.skin_cat or 1) end
+        return
+    end
     local a = p.acc
 
     if dialog == D.MENU then
         if item == 0 then show_stats(id)
-        elseif item == 1 then cmds.help(id)
-        elseif item == 2 then show_spawn(id)
-        elseif item == 3 then gang_info(id)
+        elseif item == 1 then show_gps(id)
+        elseif item == 2 then show_wardrobe(id)
+        elseif item == 3 then
+            local h, hi = my_house(a)
+            if not h then return util.info(id, "У вас нет дома. Свободные дома: /menu → GPS → Дома на продажу") end
+            gps_set(id, h.name, h.x, h.y, h.z)
         elseif item == 4 then
-            util.info(id, p.delivery and ("Доставка: " .. p.delivery[1]) or "Вы не на смене. Гараж Джоуи, Трентон.")
+            local b, bi = my_biz(a)
+            if not b then return util.info(id, "У вас нет бизнеса. Список: /menu → GPS → Бизнесы") end
+            ShowPlayerDialog(id, D.NONE, 0, b.name, biz_info(bi) .. "\nВ кассе: " .. util.money(b.cash or 0), "OK", "")
+        elseif item == 5 then gang_info(id)
+        elseif item == 6 then
+            if p.delivery then util.info(id, "Доставка: " .. p.delivery[1])
+            else gps_set(id, "Работа курьером", JOB.x, JOB.y, JOB.z) end
+        elseif item == 7 then show_spawn(id)
+        elseif item == 8 then cmds.help(id)
         end
+    elseif dialog == D.GPS then
+        if item <= 2 then show_gps_list(id, item)
+        elseif item == 3 then gps_set(id, "Работа курьером", JOB.x, JOB.y, JOB.z)
+        elseif item == 4 then gps_set(id, "Больница", CFG.spawn.x, CFG.spawn.y, CFG.spawn.z)
+        elseif item == 5 then gps_set(id, "Полицейский участок", 1143.88, -675.19, -100)
+        else RemovePlayerMarker(id, M_GPS); p.gps = nil; util.info(id, "Метка убрана") end
+    elseif dialog == D.GPS_LIST then
+        local it = p.gps_items and p.gps_items[item + 1]
+        if it then gps_set(id, it[1], it[2], it[3], it[4]) end
+    elseif dialog == D.SKIN_CAT then
+        if SKIN_CATS[item + 1] then show_skin_category(id, item + 1) end
+    elseif dialog == D.SKIN_SHOP then
+        local sid = p.skin_list and p.skin_list[item + 1]
+        if not sid then return end
+        p.skin_pick = sid
+        if a.skins and a.skins[sid] then return wear_skin(id, sid) end
+        ShowPlayerDialog(id, D.SKIN_BUY, 0, "👕 " .. skin_title(sid),
+            "Купить образ «" .. skin_title(sid) .. "» за " .. util.money(SKINS[sid][2]) .. "?\n\nУ вас: " .. util.money(a.money),
+            "Купить", "Назад")
+    elseif dialog == D.SKIN_BUY then
+        if p.skin_pick then buy_skin(id, p.skin_pick) end
+    elseif dialog == D.WARDROBE then
+        local sid = p.skin_list and p.skin_list[item + 1]
+        if sid then wear_skin(id, sid) end
     elseif dialog == D.SPAWN then
         if item == 0 then a.spawn = "hospital"
         elseif item == 1 then
@@ -835,6 +1045,10 @@ function OnPlayerEnterMarker(id, m)
     if not acc(id) then return end
     if m == M_JOB then job_menu(id)
     elseif m == M_DELIVERY then if P[id].delivery then job_delivered(id) end
+    elseif m == M_GPS then
+        RemovePlayerMarker(id, M_GPS)
+        GameText(id, "Вы прибыли: " .. (P[id].gps or ""), 2500, 1)
+        P[id].gps = nil
     elseif m > M_HOUSE and m <= M_HOUSE + #houses then on_house_marker(id, m - M_HOUSE)
     elseif m > M_BIZ and m <= M_BIZ + #businesses then on_biz_marker(id, m - M_BIZ)
     elseif m > M_GANG and m <= M_GANG + #GANGS then on_gang_marker(id, m - M_GANG)
@@ -855,6 +1069,7 @@ end
 function OnPlayerSpawn(id)
     if not acc(id) then return end
     SetPlayerMoney(id, acc(id).money)
+    SetPlayerSkin(id, acc(id).skin or 1)
     apply_spawn(id, false)
 end
 

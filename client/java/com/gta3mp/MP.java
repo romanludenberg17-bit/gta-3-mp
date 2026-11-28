@@ -36,7 +36,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.2.0";
+    public static final String VERSION = "0.3.0";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -141,6 +141,7 @@ public final class MP {
     public static void onCreate(Activity a) {
         try {
             act = a;
+            Ui.init(a);
             ui = new Handler(Looper.getMainLooper());
             File dir = filesDir();
             if (nativeOk) {
@@ -234,48 +235,38 @@ public final class MP {
     }
 
     // ---------------------------------------------------------------- overlay
-    static FrameLayout.LayoutParams lp(int gravity, int left, int top) {
-        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, gravity);
-        p.leftMargin = left;
-        p.topMargin = top;
-        return p;
-    }
+    static Button chatPill;
+    static boolean chatBarOpen;
 
-    static TextView label(float size) {
-        TextView t = new TextView(act);
-        t.setTextSize(size);
-        t.setTextColor(0xFFFFFFFF);
-        t.setShadowLayer(3f, 1.5f, 1.5f, 0xFF000000);
-        t.setClickable(false);
-        t.setFocusable(false);
-        return t;
-    }
-
-    /** chat (left, under the radar) and game text (centre); re-added if the game replaced the views */
+    /** chat (right of the radar), game text (centre), Чат/Меню pills; re-added if lost */
     static void ensureOverlay() {
         if (chatView == null || chatView.getParent() == null) {
-            chatView = label(13);
-            chatView.setMaxLines(8);
-            act.addContentView(chatView, lp(Gravity.TOP | Gravity.LEFT, 150, 330));
+            chatView = Ui.shadowText(12.5f, 0xFFFFFFFF, false);
+            chatView.setMaxLines(7);
+            chatView.setLineSpacing(0f, 1.1f);
+            chatView.setMaxWidth((int) (Ui.screenW * 0.30f));
+            act.addContentView(chatView, Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT,
+                (int) (Ui.screenW * 0.165f), (int) (Ui.screenH * 0.025f)));
             lastChat = "";
         }
         if (gameText == null || gameText.getParent() == null) {
-            gameText = label(24);
+            gameText = Ui.shadowText(26, Ui.ACCENT, true);
             gameText.setGravity(Gravity.CENTER);
             gameText.setVisibility(View.GONE);
-            act.addContentView(gameText, lp(Gravity.CENTER, 0, 0));
+            act.addContentView(gameText, Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.TOP,
+                0, (int) (Ui.screenH * 0.30f)));
         }
         if (menuButton == null || menuButton.getParent() == null) {
-            menuButton = new Button(act);
-            menuButton.setText("Меню");
-            menuButton.setTextSize(12);
-            menuButton.setBackgroundColor(0x80000000);
-            menuButton.setTextColor(0xFFFFFFFF);
-            menuButton.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) { nativeChat("/menu"); }
+            menuButton = Ui.floating("☰  Меню", new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (nativeChat("/menu") != 0) showConnectDialog();
+                }
             });
-            act.addContentView(menuButton, lp(Gravity.TOP | Gravity.CENTER_HORIZONTAL, 260, 0));
+            act.addContentView(menuButton, Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL,
+                Ui.dp(60), Ui.dp(6)));
         }
     }
 
@@ -308,6 +299,9 @@ public final class MP {
         if (ev == null) return;
         String[] f = ev.split("\u001f", -1);
         if (f[0].equals("T") && f.length >= 4) {
+            boolean big = !"1".equals(f[2]);
+            gameText.setTextSize(big ? 26 : 18);
+            gameText.setTextColor(big ? Ui.ACCENT : 0xFFFFFFFF);
             gameText.setText(f[3]);
             gameText.setVisibility(View.VISIBLE);
             gameTextUntil = System.currentTimeMillis() + Math.max(500, Integer.parseInt(f[1]));
@@ -316,60 +310,54 @@ public final class MP {
         }
     }
 
-    /** style: 0 message, 1 input, 2 list, 3 password (SA-MP numbering) */
+    /** style: 0 message, 1 input, 2 list ("left\tright" rows), 3 password (SA-MP numbering) */
     static void showServerDialog(final int id, final int style, String title, String text,
                                  String b1, String b2) {
         dialogOpen = true;
-        final boolean[] answered = {false};
-        AlertDialog.Builder b = new AlertDialog.Builder(act).setTitle(title).setCancelable(false);
-        final EditText input = (style == 1 || style == 3) ? new EditText(act) : null;
+        final Ui.Panel panel = new Ui.Panel(title);
+        final boolean[] done = {false};
+        final EditText[] input = {null};
         if (style == 2) {
             final String[] items = text.split("\n");
-            b.setItems(items, new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int which) {
-                    answered[0] = true;
-                    nativeDialogResponse(id, 1, which, items[which]);
-                }
-            });
-        } else if (input != null) {
-            LinearLayout root = new LinearLayout(act);
-            root.setOrientation(LinearLayout.VERTICAL);
-            root.setPadding(40, 10, 40, 0);
-            TextView msg = new TextView(act);
-            msg.setText(text);
-            root.addView(msg);
-            input.setSingleLine();
-            input.setInputType(style == 3
-                ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
-                : InputType.TYPE_CLASS_TEXT);
-            root.addView(input);
-            b.setView(root);
-        } else {
-            b.setMessage(text);
-        }
-        if (style != 2 && b1.length() > 0) {
-            b.setPositiveButton(b1, new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) {
-                    answered[0] = true;
-                    nativeDialogResponse(id, 1, -1, input != null ? input.getText().toString() : "");
-                }
-            });
-        }
-        if (b2.length() > 0 || style == 2) {
-            b.setNegativeButton(b2.length() > 0 ? b2 : "Закрыть", new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) {
-                    answered[0] = true;
-                    nativeDialogResponse(id, 0, -1, input != null ? input.getText().toString() : "");
-                }
-            });
-        }
-        b.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            public void onDismiss(DialogInterface d) {
-                dialogOpen = false;
-                if (!answered[0]) nativeDialogResponse(id, 0, -1, "");
+            for (int i = 0; i < items.length; i++) {
+                final int which = i;
+                panel.row(items[i], new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (done[0]) return;
+                        done[0] = true;
+                        panel.close();
+                        dialogOpen = false;
+                        nativeDialogResponse(id, 1, which, items[which]);
+                    }
+                });
             }
-        });
-        b.show();
+        } else {
+            if (text.length() > 0) panel.message(text);
+            if (style == 1 || style == 3)
+                input[0] = panel.field(null, "", style == 3 ? "Пароль" : "",
+                    style == 3 ? Ui.PASSWORD_INPUT : Ui.TEXT_INPUT);
+        }
+        View.OnClickListener answer1 = new View.OnClickListener() {
+            public void onClick(View v) {
+                if (done[0]) return;
+                done[0] = true;
+                panel.close();
+                dialogOpen = false;
+                nativeDialogResponse(id, 1, -1, input[0] != null ? input[0].getText().toString() : "");
+            }
+        };
+        View.OnClickListener answer0 = new View.OnClickListener() {
+            public void onClick(View v) {
+                if (done[0]) return;
+                done[0] = true;
+                panel.close();
+                dialogOpen = false;
+                nativeDialogResponse(id, 0, -1, input[0] != null ? input[0].getText().toString() : "");
+            }
+        };
+        panel.button(b2.length() > 0 ? b2 : (style == 2 ? "Закрыть" : ""), false, answer0);
+        if (style != 2) panel.button(b1.length() > 0 ? b1 : "OK", true, answer1);
+        panel.show();
     }
 
     static void showCrashDialog(String crash) {
@@ -408,72 +396,40 @@ public final class MP {
         });
     }
 
-    static EditText field(LinearLayout root, String label, String value, int inputType) {
-        TextView l = new TextView(act);
-        l.setText(label);
-        root.addView(l);
-        EditText e = new EditText(act);
-        e.setSingleLine();
-        e.setInputType(inputType);
-        e.setText(value);
-        root.addView(e);
-        return e;
-    }
-
     static void showConnectDialog() {
         if (act == null || act.isFinishing()) return;
         SharedPreferences p = prefs();
-        LinearLayout root = new LinearLayout(act);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(40, 20, 40, 0);
-        final EditText nick = field(root, "Ник (3-23 символа, латиница, без пробелов)",
-                p.getString("nick", ""), InputType.TYPE_CLASS_TEXT);
-        final EditText host = field(root, "Сервер (IP или домен)",
-                p.getString("host", ""), InputType.TYPE_CLASS_TEXT);
-        final EditText port = field(root, "Порт",
-                String.valueOf(p.getInt("port", 7777)), InputType.TYPE_CLASS_NUMBER);
-        final EditText spawn = field(root, "Точка появления (Портленд): 1 — больница, 2 — полицейский участок",
-                String.valueOf(p.getInt("spawn", 1)), InputType.TYPE_CLASS_NUMBER);
-        final EditText scale = field(root, "Размер текста MP (1.0 = обычный)",
-                String.valueOf(p.getFloat("text_scale", 1.0f)),
-                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        TextView status = new TextView(act);
-        status.setText("GTA3MP " + VERSION + " — статус: " + nativeStatus()
-                + "\nОнлайн: без сюжета, появление в выбранной точке."
-                + "\nОдиночная игра: обычный сюжет, мультиплеер не вмешивается."
-                + "\nВ той же Wi-Fi, что и ПК с сервером, вводите его локальный IP (192.168.x.x).");
-        root.addView(status);
-
-        new AlertDialog.Builder(act)
-            .setTitle("GTA3MP — мультиплеер")
-            .setView(root)
-            .setCancelable(false)
-            .setPositiveButton("Играть онлайн", new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) {
-                    int prt = 7777;
-                    float sc = 1.0f;
-                    try { prt = Integer.parseInt(port.getText().toString().trim()); } catch (Exception e) { }
-                    try { sc = Float.parseFloat(scale.getText().toString().trim()); } catch (Exception e) { }
-                    String n = nick.getText().toString().trim();
-                    String h = host.getText().toString().trim();
-                    prefs().edit().putString("nick", n).putString("host", h)
-                        .putInt("port", prt).putFloat("text_scale", sc).commit();
-                    nativeSetTextScale(sc);
-                    int sp = 1;
-                    try { sp = Integer.parseInt(spawn.getText().toString().trim()); } catch (Exception e) { }
-                    if (sp != 2) sp = 1;
-                    prefs().edit().putInt("online", 1).putInt("spawn", sp).commit();
-                    goOnline(h, prt, n, sp);
-                }
-            })
-            .setNegativeButton("Одиночная игра", new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) {
-                    prefs().edit().putInt("online", 0).commit();
-                    nativeSetFreeroam(0);
-                    nativeDisconnect();
-                }
-            })
-            .show();
+        final Ui.Panel panel = new Ui.Panel("GTA3MP — мультиплеер");
+        panel.message("Статус: " + nativeStatus() + "\nВ той же Wi-Fi, что и ПК с сервером, укажите его локальный IP (192.168.x.x).");
+        final EditText nick = panel.field("НИК", p.getString("nick", ""), "латиница, 3–23 символа", Ui.TEXT_INPUT);
+        final EditText host = panel.field("СЕРВЕР", p.getString("host", ""), "IP или домен", Ui.TEXT_INPUT);
+        final EditText port = panel.field("ПОРТ", String.valueOf(p.getInt("port", 7777)), "7777", Ui.NUMBER_INPUT);
+        final EditText spawn = panel.field("ПОЯВЛЕНИЕ: 1 — БОЛЬНИЦА, 2 — ПОЛИЦИЯ",
+            String.valueOf(p.getInt("spawn", 1)), "1", Ui.NUMBER_INPUT);
+        panel.button("Одиночная игра", false, new View.OnClickListener() {
+            public void onClick(View v) {
+                panel.close();
+                prefs().edit().putInt("online", 0).commit();
+                nativeSetFreeroam(0);
+                nativeDisconnect();
+            }
+        });
+        panel.button("Играть онлайн", true, new View.OnClickListener() {
+            public void onClick(View v) {
+                int prt = 7777, sp = 1;
+                try { prt = Integer.parseInt(port.getText().toString().trim()); } catch (Exception e) { }
+                try { sp = Integer.parseInt(spawn.getText().toString().trim()); } catch (Exception e) { }
+                if (sp != 2) sp = 1;
+                String n = nick.getText().toString().trim();
+                String h = host.getText().toString().trim();
+                if (h.length() == 0) { toast("Укажите сервер"); return; }
+                panel.close();
+                prefs().edit().putString("nick", n).putString("host", h).putInt("port", prt)
+                    .putInt("online", 1).putInt("spawn", sp).commit();
+                goOnline(h, prt, n, sp);
+            }
+        });
+        panel.show();
     }
 
     /** Online mode = free roam (story scripts paused, spawn point) + connect. */
@@ -511,38 +467,60 @@ public final class MP {
 
     static void ensureChatButton() {
         if (act == null || act.isFinishing()) return;
-        if (chatButton != null && chatButton.getParent() != null) return;
-        chatButton = new Button(act);
-        chatButton.setText("Чат");
-        chatButton.setTextSize(12);
-        chatButton.setBackgroundColor(0x80000000);
-        chatButton.setTextColor(0xFFFFFFFF);
-        chatButton.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { showChatDialog(); }
+        if (chatPill != null && chatPill.getParent() != null) return;
+        chatPill = Ui.floating("💬  Чат", new View.OnClickListener() {
+            public void onClick(View v) { showChatBar(); }
         });
-        chatButton.setOnLongClickListener(new View.OnLongClickListener() {
+        chatPill.setOnLongClickListener(new View.OnLongClickListener() {
             public boolean onLongClick(View v) { showConnectDialog(); return true; }
         });
-        act.addContentView(chatButton, lp(Gravity.TOP | Gravity.CENTER_HORIZONTAL, -260, 0));
+        act.addContentView(chatPill, Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL,
+            -Ui.dp(60), Ui.dp(6)));
     }
 
-    static void showChatDialog() {
-        final EditText e = new EditText(act);
-        e.setSingleLine();
-        e.setInputType(InputType.TYPE_CLASS_TEXT);
-        new AlertDialog.Builder(act)
-            .setTitle("Сообщение в чат")
-            .setView(e)
-            .setPositiveButton("Отправить", new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) {
-                    String t = e.getText().toString().trim();
-                    if (t.length() > 0 && nativeChat(t) != 0) toast("GTA3MP: нет подключения");
-                }
-            })
-            .setNeutralButton("Настройки", new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) { showConnectDialog(); }
-            })
-            .setNegativeButton("Отмена", null)
-            .show();
+    /** chat input bar at the top of the screen (keyboard opens, game stays visible) */
+    static void showChatBar() {
+        if (chatBarOpen) return;
+        chatBarOpen = true;
+        final FrameLayout backdrop = new FrameLayout(act);
+        backdrop.setBackgroundColor(0x40000000);
+        backdrop.setClickable(true);
+        LinearLayout bar = new LinearLayout(act);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(Ui.round(Ui.PANEL, 14, 0x33F2B705));
+        bar.setPadding(Ui.dp(10), Ui.dp(8), Ui.dp(10), Ui.dp(8));
+        final EditText e = Ui.input("", "Сообщение или /команда", Ui.TEXT_INPUT);
+        bar.addView(e, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final Runnable close = new Runnable() {
+            public void run() {
+                Ui.keyboard(e, false);
+                Ui.remove(backdrop);
+                chatBarOpen = false;
+            }
+        };
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.leftMargin = Ui.dp(8);
+        bar.addView(Ui.button("Отправить", true, new View.OnClickListener() {
+            public void onClick(View v) {
+                String t = e.getText().toString().trim();
+                if (t.length() > 0 && nativeChat(t) != 0) toast("GTA3MP: нет подключения");
+                close.run();
+            }
+        }), bp);
+        bar.addView(Ui.button("✕", false, new View.OnClickListener() {
+            public void onClick(View v) { close.run(); }
+        }), bp);
+        backdrop.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { close.run(); }
+        });
+        int w = Math.min(Ui.dp(640), (int) (Ui.screenW * 0.8f));
+        backdrop.addView(bar, Ui.at(w, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, Ui.dp(48)));
+        act.addContentView(backdrop, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT));
+        e.postDelayed(new Runnable() { public void run() { Ui.keyboard(e, true); } }, 120);
     }
 }

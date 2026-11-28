@@ -37,6 +37,7 @@ static int32_t money = -1;
 static int markers[512], marker_color[512];
 static int gametexts;
 static int pos_set;
+static int skin = -1;
 
 static void on_rpc(const uint8_t *d, size_t n)
 {
@@ -70,6 +71,9 @@ static void on_rpc(const uint8_t *d, size_t n)
         break;
     case RPC_S_POS:
         pos_set++;
+        break;
+    case RPC_S_SKIN:
+        skin = rpc_ru16(&r);
         break;
     }
 }
@@ -159,7 +163,8 @@ int main(int argc, char **argv)
     int nm = 0;
     for (int i = 0; i < 400; i++)
         nm += markers[i];
-    CHECK(nm == 1 + 7 + 5 + 3);
+    CHECK(nm == 1 + 7 + 6 + 3);
+    CHECK(skin >= 1 && skin <= 4);                /* a cheap starter skin, never Claude */
     printf("  register + markers: OK\n");
 
     /* ---- commands ---- */
@@ -214,6 +219,29 @@ int main(int argc, char **argv)
     marker(202, 0);
     printf("  business shop: OK\n");
 
+    /* ---- clothes shop: Claude is the last (most expensive) item ---- */
+    mpn_send_chat("/givemoney 0 2000000");
+    WAIT(money == 2085460, 2000);
+    CHECK(money == 2085460);
+    last_dialog = -1;
+    marker(206, 1);
+    WAIT(last_dialog == 30, 2000);           /* shop for sale: "Магазин / Купить бизнес / Информация" */
+    answer(30, 1, 0, "");
+    WAIT(last_dialog == 73, 2000);           /* categories */
+    CHECK(last_dialog == 73 && strstr(last_dialog_text, "Легенды"));
+    answer(73, 1, 4, "");                    /* legends */
+    WAIT(last_dialog == 70, 2000);
+    CHECK(last_dialog == 70 && strstr(last_dialog_text, "Клод") && strstr(last_dialog_text, "Асука"));
+    int n_items = 1;
+    for (const char *q = last_dialog_text; *q; q++) n_items += *q == '\n';
+    answer(70, 1, n_items - 1, "");
+    WAIT(last_dialog == 71, 2000);
+    answer(71, 1, -1, "");
+    WAIT(skin == 0, 2000);
+    CHECK(skin == 0 && money == 1085460);
+    marker(206, 0);
+    printf("  clothes shop (Claude $1 000 000): OK\n");
+
     /* ---- courier job ---- */
     last_dialog = -1;
     marker(50, 1);
@@ -259,11 +287,12 @@ int main(int argc, char **argv)
     CHECK(last_dialog == 1);
     answer(1, 1, -1, "wrong");
     last_dialog = -1;
-    WAIT(last_dialog == 1, 2000);
+    WAIT(last_dialog == 1, 3000);            /* asked again, not kicked */
+    CHECK(mpn_status() == MPN_CONNECTED);
     CHECK(chat_has("Неверный пароль"));
     answer(1, 1, -1, "secret1");
     WAIT(money == saved, 2000);
-    CHECK(money == saved);
+    CHECK(money == saved && skin == 0);      /* bought skin is remembered */
     printf("  login + persistence: OK\n");
 
     fprintf(console, "save\n");

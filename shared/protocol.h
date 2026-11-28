@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 #define GTA3MP_PROTO_MAGIC    0x4D33u      /* "3M" */
-#define GTA3MP_PROTO_VERSION  2
+#define GTA3MP_PROTO_VERSION  3
 #define GTA3MP_DEFAULT_PORT   7777
 #define GTA3MP_MAX_PLAYERS    32
 #define GTA3MP_NICK_LEN       24           /* including NUL */
@@ -70,6 +70,7 @@ enum {
     RPC_S_GAMETEXT    = 8,   /* u16 ms, u8 style (0 big, 1 subtitle), text */
     RPC_S_SPAWNPOINT  = 9,   /* f32 x, y, z, heading */
     RPC_S_WANTED      = 10,  /* u8 level */
+    RPC_S_SKIN        = 11,  /* u16 skin id (shared/skins.h) for the local player */
 };
 
 /* dialog styles (SA-MP compatible numbering) */
@@ -80,7 +81,7 @@ enum { MARKER_RED = 0, MARKER_GREEN = 1, MARKER_BLUE = 2, MARKER_WHITE = 3, MARK
 #define MARKER_FLAG_NO_3D   0x01   /* radar blip only */
 #define MARKER_FLAG_NO_BLIP 0x02   /* 3D marker only */
 
-#define GTA3MP_REL_PAYLOAD  1000   /* max RPC size incl. the id byte */
+#define GTA3MP_REL_PAYLOAD  1400   /* max RPC size incl. the id byte (one UDP packet < 1500) */
 
 enum {
     DENY_VERSION    = 1,
@@ -121,7 +122,7 @@ typedef struct {
     uint8_t  health;     /* 0..255 (clamped) */
     uint8_t  armour;
     uint8_t  weapon;     /* eWeaponType of the current weapon */
-    uint16_t model;      /* model index */
+    uint16_t model;      /* skin id (shared/skins.h) */
     uint8_t  flags;      /* MP_FLAG_* */
     uint8_t  reserved;
     uint32_t reserved2;

@@ -67,7 +67,8 @@ def main():
                 [o('test_bot'), o('gta3mp-server')],
                 [o('test_client'), o('gta3mp-server'), o('libfake_r1.so'), t('tests/rpc_test.lua')],
                 [sys.executable, t('tests/test_upnp.py'), o('gta3mp-server')],
-                [o('test_rp'), o('gta3mp-server'), rp_dir]):
+                [o('test_rp'), o('gta3mp-server'), rp_dir],
+                [sys.executable, t('tests/test_skins.py')]):
         print('==', os.path.basename(cmd[0]))
         ok &= subprocess.run(cmd).returncode == 0
     if '--windows' in sys.argv:

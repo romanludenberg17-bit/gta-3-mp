@@ -26,5 +26,7 @@ void rpcc_world_reset(void);
  * Returns 0 if there is none. */
 int  rpcc_poll_ui(char *out, size_t cap);
 void rpcc_dialog_response(int id, int button, int item, const char *text);
+/* skin id the local player currently wears (sent in SYNC) */
+int  rpcc_local_skin(void);
 
 #endif

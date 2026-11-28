@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.2.0** (on-foot sync, RP game mode in Lua, server dialogs/markers/money).
+UDP server. Current version **0.3.0** (RP game mode in Lua, skins shop, custom overlay UI, 3D markers).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -13,7 +13,7 @@ UDP server. Current version **0.2.0** (on-foot sync, RP game mode in Lua, server
 ```bash
 python3 build.py path/to/GTA-III-v1.9.apk   # output/GTA3MP-v<ver>.apk, gta3mp-server,
                                            # GTA3MP-Server-Windows-v<ver>.zip (needs mingw-w64)
-python3 tests/run_tests.py                 # test_net, test_bot, test_client, test_upnp, test_rp
+python3 tests/run_tests.py                 # test_net, test_bot, test_client, test_upnp, test_rp, test_skins
 ```
 Tools: Java 17+, openssl, gcc, Android NDK r27c (`/opt/ndk/android-ndk-r27c`, `$ANDROID_NDK_HOME`,
 or `tools/fetch_tools.py --ndk`). `tools/fetch_tools.py` fetches smali/baksmali/d8/apksig and the
@@ -74,6 +74,22 @@ AOSP testkey into `tools/cache/` (git-ignored).
    them on the game thread (money = CPlayerInfo+0xd0/+0xd4 every frame, radar blips via
    `CRadar::SetCoordBlip` for the 20 nearest markers, z <= -99 = find ground when near).
    Dialogs, game text and chat are drawn by Java (Cyrillic): `nativePollUi`, `nativeChatLines`.
+
+15. **Skins** (protocol v3: `mp_state.model` is a skin id from `shared/skins.h`; keep
+   `gamemodes/rp/skins.lua` in sync — test_skins checks it). Local: what CPed::Undress/Dress do
+   (not exported in v1.9): CWorld::Remove, vtable DeleteRwObject (slot 7), RequestSpecialModel
+   (MI_PLAYER, dff) — the mobile version removes the old model itself —, LoadAllRequestedModels,
+   check `ms_aInfoForModel[mi].loadState` (+0x10, stride 0x20; falls back to "player"), vtable
+   SetModelIndex (slot 4), CWorld::Add. Vtable slots are indexed from the vptr (`vt[slot]`), the
+   copied tables from their start (`tbl[2 + slot]`). Remote special skins share the 4 special
+   slots (models 26..29) by refcount; regular ones stream by index.
+16. **3D markers**: the game draws cylinders only for contact-point blips, so
+   `rpc_client.c` calls `C3dMarkers::PlaceMarkerSet` (type 4 = cylinder) every frame from the
+   CGame::Process hook. Nametag bars use `CSprite2d::DrawRect(CRect const&, CRGBA const&)`,
+   CRect memory order = left, bottom, right, top (`RECT()` macro).
+17. **UI** (`client/java/com/gta3mp/Ui.java`): no Android dialogs (they steal focus and pause
+   the game) — overlay panels on the content view; server list rows support "left\tright".
+   RPC payload max 1400 bytes: split long lists into categories.
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

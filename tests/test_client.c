@@ -48,7 +48,7 @@ static void f_civ_ctor(void *p, int type, unsigned model)
     FLD(p, OFF_PED_HEALTH, float) = 100.f;
     FLD(p, OFF_PED_STATE, int) = 1;
 }
-static void f_world_add(void *e) { (void)e; n_world_add++; }
+static void f_world_add(void *e) { if (e != local_ped) n_world_add++; }   /* remote peds only */
 static void f_world_remove(void *e) { (void)e; n_world_remove++; }
 static void f_removeped(void *p)
 {
@@ -124,6 +124,29 @@ static int f_blip(int type, float x, float y, float z, uint32_t c, int disp)
 static void f_blip_clear(int h) { (void)h; n_blip_clear++; }
 static void f_sprite(int h, int s) { (void)h; if (s == 17) n_sprite++; }
 static void f_override(const float *p, float h) { (void)p; (void)h; n_override++; }
+static int n_place, n_rect, n_special, n_setmodel, n_delrw;
+static char last_special[32];
+static uint8_t fake_streaminfo[100 * 0x20];
+static void f_special(int mi, const char *name, int flags)
+{
+    (void)flags;
+    n_special++;
+    if (mi == 0)                                 /* the local player's slot */
+        snprintf(last_special, sizeof last_special, "%s", name);
+    fake_streaminfo[mi * 0x20 + 0x10] = strcmp(name, "nosuchdff") ? 1 : 0;
+}
+static void f_reqmodel(int id, int fl) { (void)fl; fake_streaminfo[id * 0x20 + 0x10] = 1; }
+static void f_setmodel(void *p, unsigned mi) { (void)p; (void)mi; n_setmodel++; }
+static void f_delrw(void *p) { (void)p; n_delrw++; }
+static void *fake_player_vtbl[2 + PED_VTBL_SLOTS];
+static void f_place(uint32_t id, uint16_t type, float *pos, float size, uint8_t r, uint8_t g, uint8_t b,
+                    uint8_t a, uint16_t per, float frac, short rot)
+{
+    (void)id; (void)pos; (void)size; (void)r; (void)g; (void)b; (void)a; (void)per; (void)frac; (void)rot;
+    if (type == MARKERTYPE_CYLINDER) n_place++;
+}
+/* reads like the real CSprite2d::DrawRect (both arguments by reference) */
+static void f_rect(const float *rect, const uint32_t *c) { volatile float x = rect[3]; (void)x; (void)*c; n_rect++; }
 
 static void f_a2u(const char *a, uint16_t *u) { while ((*u++ = (uint8_t)*a++)) ; }
 static int f_w(void) { return 2400; }
@@ -205,6 +228,14 @@ static void setup_fake_game(void)
     G.CRadar_ClearBlip = f_blip_clear;
     G.CRadar_SetBlipSprite = f_sprite;
     G.CRestart_OverrideNextRestart = f_override;
+    G.C3dMarkers_PlaceMarkerSet = f_place;
+    G.CSprite2d_DrawRect = f_rect;
+    G.CStreaming_RequestSpecialModel = f_special;
+    G.CStreaming_ms_aInfoForModel = fake_streaminfo;
+    G.CStreaming_RequestModel = f_reqmodel;
+    fake_player_vtbl[2 + VSLOT_SETMODELINDEX] = (void *)f_setmodel;
+    fake_player_vtbl[2 + VSLOT_DELETERWOBJECT] = (void *)f_delrw;
+    *(void **)local_ped = &fake_player_vtbl[2];
     build_remote_vtable();
     float lp[3] = {10, 20, 30};
     ent_set_pos(local_ped, lp);
@@ -412,7 +443,7 @@ int main(int argc, char **argv)
     void (*pc)(void *) = (void (*)(void *))(*(void ***)g_rp[id].ped)[VSLOT_PROCESSCONTROL];
     pc(g_rp[id].ped);
     CHECK(n_pc == 1);
-    CHECK(strstr(last_print, "RawBot") != NULL);     /* nametag drawn last */
+    CHECK(strstr(last_print, "RawBot (") != NULL && n_rect >= 2);   /* nametag + health bar */
     printf("  spawn/sync/nametag: OK\n");
 
     /* game deletes the ped behind our back (e.g. save load) */
@@ -450,7 +481,10 @@ int main(int argc, char **argv)
     {
         uint8_t *pi = fake_players;
         CHECK(FLD(pi, OFF_PI_MONEY, int32_t) == 1234 && FLD(pi, OFF_PI_MONEY_SHOWN, int32_t) == 1234);
-        CHECK(n_blips >= 1 && n_sprite >= 1);
+        CHECK(n_blips >= 1 && n_sprite >= 1 && n_place >= 1);
+        if (strcmp(last_special, "asuka") || n_setmodel != 1 || n_delrw != 1 || rpcc_local_skin() != 47)
+            fprintf(stderr, "skin: '%s' set=%d del=%d cur=%d\n", last_special, n_setmodel, n_delrw, rpcc_local_skin());
+        CHECK(!strcmp(last_special, "asuka") && n_setmodel == 1 && n_delrw == 1 && rpcc_local_skin() == 47);
         char ev[1400];
         int got_d = 0, got_t = 0;
         while (rpcc_poll_ui(ev, sizeof ev)) {
@@ -466,6 +500,7 @@ int main(int argc, char **argv)
             if (strstr(mpn_chat[k].text, "entered 5")) found = 1;
         CHECK(found);
         rpcc_dialog_response(7, 1, 1, "два");
+        mpn_send_chat("/myskin");
         mpn_send_chat("/tp");
         mpn_send_chat("/hp");
         run_frames(600);
@@ -473,6 +508,10 @@ int main(int argc, char **argv)
         for (int k = 0; k < mpn_chat_count; k++)
             if (strstr(mpn_chat[k].text, "dlg 7 true 1 два")) found = 1;
         CHECK(found);
+        found = 0;
+        for (int k = 0; k < mpn_chat_count; k++)
+            if (strstr(mpn_chat[k].text, "skin 47")) found = 1;
+        CHECK(found);                              /* SYNC carries the skin id */
         float p[3];
         ent_get_pos(local_ped, p);
         CHECK(p[0] == 100.f && p[1] == 200.f && p[2] == 15.f);
