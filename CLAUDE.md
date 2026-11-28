@@ -1,0 +1,54 @@
+# GTA3MP — Claude Code project guide
+
+## 1. Overview
+Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
+SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
+UDP server. Current version **0.1.0** (on-foot sync + chat).
+- The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
+  After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
+- No game files in git. `build.py <apk>` patches the APK the user supplies.
+  The supported `libR1.so` sha256 is `KNOWN_LIBR1_SHA256` in `build.py`.
+
+## 2. Build & test
+```bash
+python3 build.py path/to/GTA-III-v1.9.apk   # output/GTA3MP-v<ver>.apk + output/gta3mp-server
+python3 tests/run_tests.py                 # test_net, test_bot, test_client (ASan/UBSan)
+```
+Tools: Java 17+, openssl, gcc, Android NDK r27c (`/opt/ndk/android-ndk-r27c`, `$ANDROID_NDK_HOME`,
+or `tools/fetch_tools.py --ndk`). `tools/fetch_tools.py` fetches smali/baksmali/d8/apksig and the
+AOSP testkey into `tools/cache/` (git-ignored).
+
+## 3. Invariants (DO NOT BREAK)
+1. **Signing key** = public AOSP `testkey` (cert sha256 `A40DA80A…F5DC`), same as the user's
+   "GTA-III-v1.9-patched" APK, so updates install in place and keep `Android/data` game files.
+   The build verifies the signature with apksig and fails if the cert differs.
+2. **Injection**: `GTA3.<clinit>` loads `gta3mp` right after `R1`; `GTA3.onCreate` calls
+   `com.gta3mp.MP.onCreate(Activity)` before its final `return-void`. `patch_smali` asserts the
+   exact patterns. `lib/armeabi-v7a` is removed (MP is arm64 only).
+3. **Hooks** are GOT (JUMP_SLOT) patches in libR1: `CGame::Process` (game tick → `mp_frame`) and
+   `CHud::Draw` (overlay). Only hook functions whose callers go through the PLT (check with
+   objdump: some intra-library calls are direct `bl`). Restore the page protection read from
+   `/proc/self/maps` (16 KiB pages may mix RELRO and .data).
+4. **Offsets** in `client/native/game.h` are for v1.9 arm64 only; each one names the instruction
+   it was derived from. Ped pool entry size is 0x798; free-slot flag is bit7 of the pool flags.
+5. **Remote players** are `CCivilianPed` with a private vtable copy (slot 9 ProcessControl →
+   `CPed::ProcessControl`, no civilian AI), `m_nCreatedBy = 2` (mission) so population code
+   won't delete them. Every frame `ped_alive()` validates the pointer against the ped pool and
+   our vtable — never call into a ped that failed this check (save loads delete entities).
+6. **Threads**: `mpn_tick`/`mpn_remote[]` are touched under `g_tick_mu` (game thread + the
+   keep-alive thread that ticks while the game loop is paused). Java calls only the
+   thread-safe `mpn_configure/mpn_disconnect/mpn_send_chat`.
+7. **Protocol** (`shared/protocol.h`): bump `GTA3MP_PROTO_VERSION` on any incompatible change;
+   `_Static_assert`s pin the struct sizes. Server and client must be rebuilt together.
+8. Java is compiled against hand-written stubs in `client/stubs` (exact framework signatures,
+   never packaged) and dexed with d8 into `classes2.dex`.
+
+## 4. Diagnostics
+Client log: `<getExternalFilesDir>/gta3mp.log` (= `Android/data/com.rockstar.gta3/files/`) and
+logcat tag `GTA3MP`. Server logs joins/leaves/chat to stdout. `gta3mp-server -bot` adds a
+circling test player for single-device testing.
+
+## 5. Roadmap
+0.2 vehicles (driver sync via CAutomobile), weapons (model streaming + SetCurrentWeapon),
+0.3 damage/death sync, spawn points, disable story scripts/traffic for a free-roam mode,
+in-game chat input, server-side scripting.

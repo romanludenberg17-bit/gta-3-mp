@@ -1,0 +1,331 @@
+/*
+ * Host test of the client glue (client/native/main.c) against a fake game:
+ * fake ped pool / vtables / fonts / camera, a real gta3mp-server and a raw
+ * UDP bot. Checks the remote-player life cycle and the GOT hook mechanics.
+ *
+ * Built and run by tests/run_tests.py.
+ */
+#define _GNU_SOURCE
+#include "../client/native/main.c"
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
+int g_test_verbose;
+
+#define POOL_N 16
+#define STRIDE 0x798
+static uint8_t pool_entries[POOL_N * STRIDE] __attribute__((aligned(16)));
+static int8_t pool_flags[POOL_N];
+static struct { uint8_t *entries; int8_t *flags; int size; int alloc; } fake_pool;
+static void *fake_pool_ptr = &fake_pool;
+static uint8_t local_ped[STRIDE] __attribute__((aligned(16)));
+static void *fake_civ_vtbl[2 + PED_VTBL_SLOTS];
+static int n_world_add, n_world_remove, n_removeped, n_pc, n_moveanim, n_print, n_teleport;
+static char last_print[256];
+
+static void *f_FindPlayerPed(void) { return local_ped; }
+static void *f_CPed_new(unsigned long sz)
+{
+    (void)sz;
+    for (int i = 0; i < POOL_N; i++)
+        if (pool_flags[i] < 0) {
+            pool_flags[i] = 0;
+            memset(pool_entries + i * STRIDE, 0, STRIDE);
+            return pool_entries + i * STRIDE;
+        }
+    return NULL;
+}
+static void f_civ_ctor(void *p, int type, unsigned model)
+{
+    (void)type;
+    *(void **)p = &fake_civ_vtbl[2];
+    FLD(p, OFF_ENT_MODEL, int16_t) = (int16_t)model;
+    FLD(p, OFF_PED_HEALTH, float) = 100.f;
+    FLD(p, OFF_PED_STATE, int) = 1;
+}
+static void f_world_add(void *e) { (void)e; n_world_add++; }
+static void f_world_remove(void *e) { (void)e; n_world_remove++; }
+static void f_removeped(void *p)
+{
+    n_removeped++;
+    pool_flags[((uint8_t *)p - pool_entries) / STRIDE] = (int8_t)0x80;
+}
+static void f_req(int id, int fl) { (void)id; (void)fl; }
+static void f_loadall(int x) { (void)x; }
+static void f_pc(void *p) { (void)p; n_pc++; }
+static void f_setmovestate(void *p, int s) { FLD(p, OFF_PED_MOVESTATE, int) = s; }
+static void f_noop(void *p) { (void)p; }
+static void f_teleport(void *p, float x, float y, float z)
+{
+    float v[3] = {x, y, z};
+    ent_set_pos(p, v);
+    n_teleport++;
+}
+static void f_setheading(void *p, float h) { (void)p; (void)h; }
+static void f_moveanim(void *p) { (void)p; n_moveanim++; }
+static void f_ff(float a, float b) { (void)a; (void)b; }
+static void f_u32(uint32_t c) { (void)c; }
+static void f_s16(short s) { (void)s; }
+static void f_f(float f) { (void)f; }
+static void f_v(void) { }
+static void f_print(float x, float y, uint16_t *s)
+{
+    (void)x;
+    (void)y;
+    int i = 0;
+    for (; s[i] && i < 255; i++)
+        last_print[i] = (char)s[i];
+    last_print[i] = 0;
+    n_print++;
+}
+static _Bool f_calc(const RwV3d *in, RwV3d *out, float *w, float *h, _Bool fc)
+{
+    (void)in; (void)fc;
+    out->x = 100; out->y = 100; out->z = 10;
+    *w = *h = 1;
+    return 1;
+}
+static void f_a2u(const char *a, uint16_t *u) { while ((*u++ = (uint8_t)*a++)) ; }
+static int f_w(void) { return 2400; }
+static int f_h(void) { return 1080; }
+
+static void setup_fake_game(void)
+{
+    for (int i = 0; i < POOL_N; i++)
+        pool_flags[i] = (int8_t)0x80;
+    fake_pool.entries = pool_entries;
+    fake_pool.flags = pool_flags;
+    fake_pool.size = POOL_N;
+    g_ped_pool = &fake_pool_ptr;
+    fake_civ_vtbl[2 + VSLOT_PROCESSCONTROL] = (void *)f_noop;
+    fake_civ_vtbl[2 + VSLOT_SETMOVEANIM] = (void *)f_moveanim;
+    G.vtbl_CCivilianPed = fake_civ_vtbl;
+    G.FindPlayerPed = f_FindPlayerPed;
+    G.CPed_new = f_CPed_new;
+    G.CCivilianPed_ctor = f_civ_ctor;
+    G.CWorld_Add = f_world_add;
+    G.CWorld_Remove = f_world_remove;
+    G.CPopulation_RemovePed = f_removeped;
+    G.CStreaming_RequestModel = f_req;
+    G.CStreaming_LoadAllRequestedModels = f_loadall;
+    G.CPed_ProcessControl = f_pc;
+    G.CPed_SetMoveState = f_setmovestate;
+    G.CPed_SetIdle = f_noop;
+    G.CPed_Teleport = f_teleport;
+    G.CPlaceable_SetHeading = f_setheading;
+    G.CPhysical_RemoveAndAdd = f_noop;
+    G.CEntity_UpdateRwFrame = f_noop;
+    G.CFont_SetScale = f_ff;
+    G.CFont_SetColor = f_u32;
+    G.CFont_SetDropColor = f_u32;
+    G.CFont_SetDropShadowPosition = f_s16;
+    G.CFont_SetFontStyle = f_s16;
+    G.CFont_PrintString = f_print;
+    G.CFont_SetPropOn = f_v;
+    G.CFont_SetCentreOn = f_v;
+    G.CFont_SetCentreOff = f_v;
+    G.CFont_SetCentreSize = f_f;
+    G.CFont_SetJustifyOn = f_v;
+    G.CFont_SetJustifyOff = f_v;
+    G.CFont_SetRightJustifyOff = f_v;
+    G.CFont_SetBackgroundOff = f_v;
+    G.CFont_SetWrapx = f_f;
+    G.CFont_PushState = f_v;
+    G.CFont_PopState = f_v;
+    G.CSprite_CalcScreenCoors = f_calc;
+    G.AsciiToUnicode = f_a2u;
+    G.OS_ScreenGetWidth = f_w;
+    G.OS_ScreenGetHeight = f_h;
+    build_remote_vtable();
+    float lp[3] = {10, 20, 30};
+    ent_set_pos(local_ped, lp);
+    FLD(local_ped, OFF_PED_HEALTH, float) = 77.f;
+    FLD(local_ped, OFF_PED_MOVESTATE, int) = MP_MOVE_WALK;
+    FLD(local_ped, OFF_ENT_MODEL, int16_t) = 0;
+}
+
+static void sleep_ms(int ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+/* frames for `ms` milliseconds at ~50 fps */
+static void run_frames(int ms)
+{
+    uint64_t t0 = now_ms();
+    while (now_ms() - t0 < (uint64_t)ms) {
+        mp_frame();
+        draw_overlay();
+        sleep_ms(20);
+    }
+}
+
+/* raw protocol bot (child process) */
+static void bot(int port, int run_ms, float x)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    pkt_c_join j = {0};
+    mp_hdr_init(&j.h, PKT_C_JOIN);
+    j.version = GTA3MP_PROTO_VERSION;
+    strcpy(j.nick, "RawBot");
+    sendto(s, &j, sizeof j, 0, (struct sockaddr *)&a, sizeof a);
+    pkt_c_sync sy = {0};
+    mp_hdr_init(&sy.h, PKT_C_SYNC);
+    sy.st.pos[0] = x;
+    sy.st.pos[1] = 5;
+    sy.st.pos[2] = 7;
+    sy.st.health = 90;
+    sy.st.move_state = MP_MOVE_RUN;
+    uint64_t t0 = now_ms();
+    while (now_ms() - t0 < (uint64_t)run_ms) {
+        sy.seq++;
+        sendto(s, &sy, sizeof sy, 0, (struct sockaddr *)&a, sizeof a);
+        char buf[2048];
+        while (recv(s, buf, sizeof buf, MSG_DONTWAIT) > 0) { }
+        sleep_ms(50);
+    }
+    pkt_c_leave l;
+    mp_hdr_init(&l.h, PKT_C_LEAVE);
+    sendto(s, &l, sizeof l, 0, (struct sockaddr *)&a, sizeof a);
+    _exit(0);
+}
+
+static int find_remote(void)
+{
+    for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
+        if (g_rp[i].ped)
+            return i;
+    return -1;
+}
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "CHECK failed line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+
+static int test_got_hook(const char *fake_lib)
+{
+    void *h = dlopen(fake_lib, RTLD_NOW);
+    CHECK(h);
+    int (*caller)(void) = (int (*)(void))dlsym(h, "caller");
+    CHECK(caller && caller() == 10);
+    Dl_info di;
+    CHECK(dladdr((void *)caller, &di));
+    uintptr_t saved = g_r1_base;
+    g_r1_base = (uintptr_t)di.dli_fbase;
+    int (*orig)(void) = NULL;
+    int repl(void);
+    CHECK(got_hook("target", (void *)repl, (void **)&orig) == 0);
+    CHECK(orig && orig() == 1);
+    CHECK(caller() == 20);
+    CHECK(got_hook("no_such_symbol", (void *)repl, NULL) != 0);
+    g_r1_base = saved;
+    printf("  got_hook: OK\n");
+    return 0;
+}
+int repl(void) { return 2; }
+
+int main(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s gta3mp-server libfake_r1.so\n", argv[0]);
+        return 2;
+    }
+    g_test_verbose = getenv("VERBOSE") != NULL;
+    mpn_log = mp_log;
+    setup_fake_game();
+    if (test_got_hook(argv[2]))
+        return 1;
+
+    srand((unsigned)getpid());
+    int port = 20000 + rand() % 20000;
+    char ports[16];
+    snprintf(ports, sizeof ports, "%d", port);
+    pid_t srv = fork();
+    if (srv == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        dup2(fd, 0);
+        if (!g_test_verbose)
+            dup2(fd, 1);
+        execl(argv[1], argv[1], "-p", ports, "-n", "GlueTest", (char *)NULL);
+        _exit(127);
+    }
+    sleep_ms(300);
+    pid_t b = fork();
+    if (b == 0)
+        bot(port, 6000, 50.f);
+
+    CHECK(mpn_configure("127.0.0.1", port, "Tester", 0) == 0);
+    run_frames(1500);
+    CHECK(mpn_status() == MPN_CONNECTED);
+    int id = find_remote();
+    CHECK(id >= 0);
+    CHECK(strcmp(mpn_remote[id].nick, "RawBot") == 0);
+    CHECK(ped_alive(g_rp[id].ped));
+    float pos[3];
+    ent_get_pos(g_rp[id].ped, pos);
+    CHECK(fabsf(pos[0] - 50.f) < 0.5f && fabsf(pos[1] - 5.f) < 0.5f);
+    CHECK(FLD(g_rp[id].ped, OFF_PED_MOVESTATE, int) == MP_MOVE_RUN);
+    CHECK(FLD(g_rp[id].ped, OFF_PED_HEALTH, float) == 90.f);
+    CHECK(FLD(g_rp[id].ped, OFF_PED_CREATEDBY, uint8_t) == CREATED_BY_MISSION);
+    CHECK(n_world_add == 1 && n_moveanim > 0);
+    /* the private vtable routes ProcessControl to CPed::ProcessControl */
+    void (*pc)(void *) = (void (*)(void *))(*(void ***)g_rp[id].ped)[VSLOT_PROCESSCONTROL];
+    pc(g_rp[id].ped);
+    CHECK(n_pc == 1);
+    CHECK(strstr(last_print, "RawBot") != NULL);     /* nametag drawn last */
+    printf("  spawn/sync/nametag: OK\n");
+
+    /* game deletes the ped behind our back (e.g. save load) */
+    pool_flags[((uint8_t *)g_rp[id].ped - pool_entries) / STRIDE] = (int8_t)0x80;
+    int removed_before = n_removeped;
+    run_frames(200);
+    CHECK(n_removeped == removed_before);           /* must not double-free */
+    CHECK(g_rp[id].ped != NULL && n_world_add == 2);  /* respawned */
+    printf("  vanished ped handled: OK\n");
+
+    /* killed locally -> despawn, respawn after 1 s */
+    FLD(g_rp[id].ped, OFF_PED_STATE, int) = PED_STATE_DEAD;
+    run_frames(100);
+    CHECK(g_rp[id].ped == NULL && n_removeped == removed_before + 1);
+    run_frames(1200);
+    CHECK(g_rp[id].ped != NULL && n_world_add == 3);
+    printf("  local death respawn: OK\n");
+
+    /* big jump -> teleport */
+    int tp = n_teleport;
+    float far[3] = {1000, 1000, 0};
+    ent_set_pos(g_rp[id].ped, far);
+    run_frames(100);
+    CHECK(n_teleport > tp);
+    printf("  teleport on desync: OK\n");
+
+    /* bot leaves -> despawned */
+    waitpid(b, NULL, 0);
+    run_frames(1500);
+    CHECK(find_remote() < 0);
+    CHECK(n_removeped == removed_before + 2);
+    printf("  leave -> despawn: OK\n");
+
+    /* chat round trip through the server */
+    CHECK(mpn_send_chat("hello world") == 0);
+    run_frames(500);
+    int found = 0;
+    for (int k = 0; k < mpn_chat_count; k++)
+        if (strstr(mpn_chat[k].text, "Tester: hello world"))
+            found = 1;
+    CHECK(found);
+    printf("  chat: OK\n");
+
+    kill(srv, SIGTERM);
+    waitpid(srv, NULL, 0);
+    printf("test_client: PASS\n");
+    return 0;
+}

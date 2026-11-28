@@ -1,0 +1,674 @@
+/*
+ * libgta3mp.so -- GTA3MP client for GTA III Android v1.9 (arm64-v8a).
+ *
+ * Loaded from GTA3.<clinit> right after libR1.so (System.loadLibrary).
+ * JNI_OnLoad resolves game functions by name and installs hooks by patching
+ * libR1's GOT (all calls we hook go through the PLT):
+ *   CGame::Process  -> network tick + remote player update (game thread)
+ *   CHud::Draw      -> overlay: status line, chat, nametags
+ * Remote players are CCivilianPed instances with a private copy of the
+ * vtable whose ProcessControl skips the civilian AI.
+ */
+#include <android/log.h>
+#include <dlfcn.h>
+#include <elf.h>
+#include <jni.h>
+#include <link.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "game.h"
+#include "../../shared/mpnet.h"
+
+#ifndef GTA3MP_JUMP_SLOT
+#define GTA3MP_JUMP_SLOT R_AARCH64_JUMP_SLOT   /* host tests override this */
+#endif
+
+#ifndef GTA3MP_VERSION
+#define GTA3MP_VERSION "dev"
+#endif
+
+game_fns G;
+
+/* ------------------------------------------------------------------------ */
+/* logging                                                                   */
+/* ------------------------------------------------------------------------ */
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_logf;
+
+static void mp_log(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    __android_log_write(ANDROID_LOG_INFO, "GTA3MP", buf);
+    pthread_mutex_lock(&g_log_mu);
+    if (g_logf) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        struct tm tm;
+        localtime_r(&ts.tv_sec, &tm);
+        fprintf(g_logf, "%02d:%02d:%02d.%03ld %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec,
+                ts.tv_nsec / 1000000, buf);
+        fflush(g_logf);
+    }
+    pthread_mutex_unlock(&g_log_mu);
+}
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* ------------------------------------------------------------------------ */
+/* symbol resolution + GOT hooks                                             */
+/* ------------------------------------------------------------------------ */
+static void *g_r1;              /* dlopen handle of libR1.so */
+static uintptr_t g_r1_base;
+static void **g_ped_pool;       /* &CPools::ms_pPedPool */
+static int g_ok;                /* all symbols resolved and hooks installed */
+
+#define RESOLVE(field, name)                                                  \
+    do {                                                                      \
+        *(void **)&G.field = dlsym(g_r1, name);                               \
+        if (!G.field) { mp_log("missing symbol %s", name); missing++; }       \
+    } while (0)
+
+static int game_resolve(void)
+{
+    int missing = 0;
+    g_r1 = dlopen("libR1.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!g_r1) {
+        mp_log("libR1.so is not loaded: %s", dlerror());
+        return -1;
+    }
+    RESOLVE(FindPlayerPed, "_Z13FindPlayerPedv");
+    RESOLVE(CGame_Process, "_ZN5CGame7ProcessEv");
+    RESOLVE(CHud_Draw, "_ZN4CHud4DrawEv");
+    RESOLVE(CPed_new, "_ZN4CPednwEm");
+    RESOLVE(CCivilianPed_ctor, "_ZN12CCivilianPedC1E8ePedTypej");
+    RESOLVE(CWorld_Add, "_ZN6CWorld3AddEP7CEntity");
+    RESOLVE(CWorld_Remove, "_ZN6CWorld6RemoveEP7CEntity");
+    RESOLVE(CPopulation_RemovePed, "_ZN11CPopulation9RemovePedEP4CPed");
+    RESOLVE(CStreaming_RequestModel, "_ZN10CStreaming12RequestModelEii");
+    RESOLVE(CStreaming_LoadAllRequestedModels, "_ZN10CStreaming22LoadAllRequestedModelsEb");
+    RESOLVE(CPed_ProcessControl, "_ZN4CPed14ProcessControlEv");
+    RESOLVE(CPed_SetMoveState, "_ZN4CPed12SetMoveStateE10eMoveState");
+    RESOLVE(CPed_SetIdle, "_ZN4CPed7SetIdleEv");
+    RESOLVE(CPed_Teleport, "_ZN4CPed8TeleportE7CVector");
+    RESOLVE(CPlaceable_SetHeading, "_ZN10CPlaceable10SetHeadingEf");
+    RESOLVE(CPhysical_RemoveAndAdd, "_ZN9CPhysical12RemoveAndAddEv");
+    RESOLVE(CEntity_UpdateRwFrame, "_ZN7CEntity13UpdateRwFrameEv");
+    RESOLVE(CFont_SetScale, "_ZN5CFont8SetScaleEff");
+    RESOLVE(CFont_SetColor, "_ZN5CFont8SetColorE5CRGBA");
+    RESOLVE(CFont_SetDropColor, "_ZN5CFont12SetDropColorE5CRGBA");
+    RESOLVE(CFont_SetDropShadowPosition, "_ZN5CFont21SetDropShadowPositionEs");
+    RESOLVE(CFont_SetFontStyle, "_ZN5CFont12SetFontStyleEs");
+    RESOLVE(CFont_PrintString, "_ZN5CFont11PrintStringEffPt");
+    RESOLVE(CFont_SetPropOn, "_ZN5CFont9SetPropOnEv");
+    RESOLVE(CFont_SetCentreOn, "_ZN5CFont11SetCentreOnEv");
+    RESOLVE(CFont_SetCentreOff, "_ZN5CFont12SetCentreOffEv");
+    RESOLVE(CFont_SetCentreSize, "_ZN5CFont13SetCentreSizeEf");
+    RESOLVE(CFont_SetJustifyOn, "_ZN5CFont12SetJustifyOnEv");
+    RESOLVE(CFont_SetJustifyOff, "_ZN5CFont13SetJustifyOffEv");
+    RESOLVE(CFont_SetRightJustifyOff, "_ZN5CFont18SetRightJustifyOffEv");
+    RESOLVE(CFont_SetBackgroundOff, "_ZN5CFont16SetBackgroundOffEv");
+    RESOLVE(CFont_SetWrapx, "_ZN5CFont8SetWrapxEf");
+    RESOLVE(CFont_PushState, "_ZN5CFont9PushStateEv");
+    RESOLVE(CFont_PopState, "_ZN5CFont8PopStateEv");
+    RESOLVE(CSprite_CalcScreenCoors, "_ZN7CSprite15CalcScreenCoorsERK5RwV3dPS0_PfS4_b");
+    RESOLVE(AsciiToUnicode, "_Z14AsciiToUnicodePKcPt");
+    RESOLVE(OS_ScreenGetWidth, "_Z17OS_ScreenGetWidthv");
+    RESOLVE(OS_ScreenGetHeight, "_Z18OS_ScreenGetHeightv");
+    RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
+    g_ped_pool = dlsym(g_r1, "_ZN6CPools11ms_pPedPoolE");
+    if (!g_ped_pool) {
+        mp_log("missing symbol CPools::ms_pPedPool");
+        missing++;
+    }
+
+    Dl_info di;
+    if (dladdr((void *)G.CGame_Process, &di) && di.dli_fbase)
+        g_r1_base = (uintptr_t)di.dli_fbase;
+    else
+        missing++;
+    return missing ? -1 : 0;
+}
+
+/* Current protection of the page containing `addr` (from /proc/self/maps). */
+static int page_prot(uintptr_t addr)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    int prot = PROT_READ;
+    if (!f)
+        return prot;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3)
+            continue;
+        if (addr >= lo && addr < hi) {
+            prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
+                   (perms[2] == 'x' ? PROT_EXEC : 0);
+            break;
+        }
+    }
+    fclose(f);
+    return prot;
+}
+
+/* Replace the GOT slot (R_AARCH64_JUMP_SLOT) of `sym` in libR1.so. */
+static int got_hook(const char *sym, void *repl, void **orig)
+{
+    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)g_r1_base;
+    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(g_r1_base + eh->e_phoff);
+    const ElfW(Dyn) *dyn = NULL;
+    for (int i = 0; i < eh->e_phnum; i++)
+        if (ph[i].p_type == PT_DYNAMIC)
+            dyn = (const ElfW(Dyn) *)(g_r1_base + ph[i].p_vaddr);
+    if (!dyn)
+        return -1;
+
+    uintptr_t jmprel = 0, symtab = 0, strtab = 0;
+    size_t pltrelsz = 0;
+    for (; dyn->d_tag != DT_NULL; dyn++) {
+        switch (dyn->d_tag) {
+        case DT_JMPREL:   jmprel = dyn->d_un.d_ptr; break;
+        case DT_PLTRELSZ: pltrelsz = dyn->d_un.d_val; break;
+        case DT_SYMTAB:   symtab = dyn->d_un.d_ptr; break;
+        case DT_STRTAB:   strtab = dyn->d_un.d_ptr; break;
+        }
+    }
+    /* bionic does not relocate d_ptr values; glibc does */
+    if (jmprel < g_r1_base) jmprel += g_r1_base;
+    if (symtab < g_r1_base) symtab += g_r1_base;
+    if (strtab < g_r1_base) strtab += g_r1_base;
+
+    const ElfW(Rela) *rel = (const ElfW(Rela) *)jmprel;
+    const ElfW(Sym) *st = (const ElfW(Sym) *)symtab;
+    const char *str = (const char *)strtab;
+    for (size_t i = 0; i < pltrelsz / sizeof(ElfW(Rela)); i++) {
+        if (ELF64_R_TYPE(rel[i].r_info) != GTA3MP_JUMP_SLOT)
+            continue;
+        if (strcmp(str + st[ELF64_R_SYM(rel[i].r_info)].st_name, sym) != 0)
+            continue;
+        void **slot = (void **)(g_r1_base + rel[i].r_offset);
+        long pg = sysconf(_SC_PAGESIZE);
+        uintptr_t page = (uintptr_t)slot & ~(uintptr_t)(pg - 1);
+        int prot = page_prot((uintptr_t)slot);     /* RELRO: normally read-only */
+        if (!(prot & PROT_WRITE) &&
+            mprotect((void *)page, (size_t)pg, prot | PROT_READ | PROT_WRITE) != 0) {
+            mp_log("mprotect failed for %s", sym);
+            return -1;
+        }
+        if (orig)
+            *orig = *slot;
+        __atomic_store_n(slot, repl, __ATOMIC_SEQ_CST);
+        if (!(prot & PROT_WRITE))
+            mprotect((void *)page, (size_t)pg, prot);
+        mp_log("hooked %s (slot +0x%lx)", sym, (unsigned long)rel[i].r_offset);
+        return 0;
+    }
+    mp_log("GOT slot for %s not found", sym);
+    return -1;
+}
+
+/* ------------------------------------------------------------------------ */
+/* remote players                                                           */
+/* ------------------------------------------------------------------------ */
+typedef struct {
+    void    *ped;
+    uint16_t model;
+    uint64_t retry_at;
+} remote_ped;
+
+static remote_ped g_rp[GTA3MP_MAX_PLAYERS];
+static void *g_remote_vtbl[2 + PED_VTBL_SLOTS];
+static pthread_mutex_t g_tick_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint64_t g_last_game_tick;
+
+static void remote_ProcessControl(void *self)
+{
+    /* physics + animation only, no CCivilianPed AI */
+    G.CPed_ProcessControl(self);
+}
+
+static void build_remote_vtable(void)
+{
+    memcpy(g_remote_vtbl, G.vtbl_CCivilianPed, sizeof g_remote_vtbl);
+    g_remote_vtbl[2 + VSLOT_PROCESSCONTROL] = (void *)remote_ProcessControl;
+}
+
+/* Is `p` still a live ped of ours in the ped pool? (save loads, restarts
+ * and pool clean-ups may delete entities behind our back) */
+static int ped_alive(void *p)
+{
+    uint8_t *pool = *(uint8_t **)g_ped_pool;
+    if (!pool || !p)
+        return 0;
+    uint8_t *entries = *(uint8_t **)(pool + 0x0);
+    int8_t *flags = *(int8_t **)(pool + 0x8);
+    int size = *(int *)(pool + 0x10);
+    const ptrdiff_t stride = 0x798;              /* CPed::operator new */
+    ptrdiff_t off = (uint8_t *)p - entries;
+    if (off < 0 || off % stride != 0 || off / stride >= size)
+        return 0;
+    if (flags[off / stride] < 0)                 /* bit7 = free slot */
+        return 0;
+    return *(void **)p == (void *)&g_remote_vtbl[2];
+}
+
+static uint16_t sanitize_model(uint16_t m)
+{
+    /* GTA III ped models are 0..89; 26..29 are script-loaded special chars */
+    if (m > 89 || (m >= 26 && m <= 29))
+        return 0;
+    return m;
+}
+
+static void despawn(int id)
+{
+    remote_ped *r = &g_rp[id];
+    if (r->ped && ped_alive(r->ped)) {
+        G.CPopulation_RemovePed(r->ped);
+        mp_log("despawned remote %d", id);
+    }
+    r->ped = NULL;
+}
+
+static void spawn(int id, const mpn_remote_t *m, uint64_t now)
+{
+    remote_ped *r = &g_rp[id];
+    uint16_t model = sanitize_model(m->st.model);
+    if (model != 0) {
+        G.CStreaming_RequestModel(model, 1);
+        G.CStreaming_LoadAllRequestedModels(0);
+    }
+    void *p = G.CPed_new(0x678);
+    if (!p) {
+        mp_log("ped pool full, cannot spawn remote %d", id);
+        r->retry_at = now + 2000;
+        return;
+    }
+    G.CCivilianPed_ctor(p, PEDTYPE_CIVMALE, model);
+    *(void **)p = (void *)&g_remote_vtbl[2];
+    FLD(p, OFF_PED_CREATEDBY, uint8_t) = CREATED_BY_MISSION;
+    ent_set_pos(p, m->st.pos);
+    FLD(p, OFF_PED_ROT_CUR, float) = m->st.heading;
+    FLD(p, OFF_PED_ROT_DEST, float) = m->st.heading;
+    G.CPlaceable_SetHeading(p, m->st.heading);
+    G.CEntity_UpdateRwFrame(p);
+    G.CWorld_Add(p);
+    r->ped = p;
+    r->model = m->st.model;
+    mp_log("spawned remote %d '%s' model %u at %.1f %.1f %.1f", id, m->nick, model,
+           m->st.pos[0], m->st.pos[1], m->st.pos[2]);
+}
+
+static void apply_state(remote_ped *r, const mpn_remote_t *m, uint64_t now)
+{
+    void *p = r->ped;
+    const mp_state *s = &m->st;
+    float dt = (float)(now - m->t_st);
+    if (dt > 300.f)
+        dt = 300.f;
+    float steps = dt / 20.f;            /* m_vecMoveSpeed is per 1/50 s step */
+    float tgt[3], cur[3];
+    for (int k = 0; k < 3; k++)
+        tgt[k] = s->pos[k] + s->vel[k] * steps;
+    ent_get_pos(p, cur);
+    float dx = tgt[0] - cur[0], dy = tgt[1] - cur[1], dz = tgt[2] - cur[2];
+    float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > 6.f * 6.f) {
+        G.CPed_Teleport(p, tgt[0], tgt[1], tgt[2]);
+    } else {
+        cur[0] += dx * 0.35f;
+        cur[1] += dy * 0.35f;
+        cur[2] += dz * 0.35f;
+        ent_set_pos(p, cur);
+        G.CPhysical_RemoveAndAdd(p);
+    }
+    memcpy((uint8_t *)p + OFF_PHYS_MOVESPEED, s->vel, 12);
+    FLD(p, OFF_PED_ROT_CUR, float) = s->heading;
+    FLD(p, OFF_PED_ROT_DEST, float) = s->heading;
+    G.CPlaceable_SetHeading(p, s->heading);
+    G.CEntity_UpdateRwFrame(p);
+
+    if (FLD(p, OFF_PED_MOVESTATE, int) != s->move_state)
+        G.CPed_SetMoveState(p, s->move_state);
+    void (*set_move_anim)(void *) = (void (*)(void *))g_remote_vtbl[2 + VSLOT_SETMOVEANIM];
+    set_move_anim(p);
+
+    float hp = (float)s->health;
+    FLD(p, OFF_PED_HEALTH, float) = hp < 1.f ? 1.f : hp;
+    FLD(p, OFF_PED_ARMOUR, float) = (float)s->armour;
+}
+
+static int build_local_state(mp_state *st)
+{
+    void *ped = G.FindPlayerPed();
+    if (!ped)
+        return 0;
+    memset(st, 0, sizeof *st);
+    void *src = ped;
+    if (FLD(ped, OFF_PED_INVEHICLE, uint8_t) && FLD(ped, OFF_PED_VEHICLE, void *)) {
+        src = FLD(ped, OFF_PED_VEHICLE, void *);
+        st->flags |= MP_FLAG_IN_VEHICLE;
+    }
+    ent_get_pos(src, st->pos);
+    memcpy(st->vel, (uint8_t *)src + OFF_PHYS_MOVESPEED, 12);
+    st->heading = FLD(ped, OFF_PED_ROT_CUR, float);
+    int ms = FLD(ped, OFF_PED_MOVESTATE, int);
+    st->move_state = (uint8_t)(ms < 0 || ms > 7 ? 0 : ms);
+    float hp = FLD(ped, OFF_PED_HEALTH, float), ar = FLD(ped, OFF_PED_ARMOUR, float);
+    st->health = (uint8_t)(hp <= 0 ? 0 : hp >= 255 ? 255 : hp);
+    st->armour = (uint8_t)(ar <= 0 ? 0 : ar >= 255 ? 255 : ar);
+    int8_t slot = FLD(ped, OFF_PED_CURWEAPON, int8_t);
+    if (slot >= 0 && slot < 13)
+        st->weapon = (uint8_t)FLD(ped, OFF_PED_WEAPONS + slot * WEAPON_STRIDE, int);
+    st->model = (uint16_t)FLD(ped, OFF_ENT_MODEL, int16_t);
+    int ps = FLD(ped, OFF_PED_STATE, int);
+    if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD)
+        st->flags |= MP_FLAG_DEAD;
+    return 1;
+}
+
+static void mp_frame(void)
+{
+    uint64_t now = now_ms();
+    mp_state st;
+    int have_local = build_local_state(&st);
+
+    pthread_mutex_lock(&g_tick_mu);
+    g_last_game_tick = now;
+    mpn_tick(now, have_local ? &st : NULL);
+
+    int connected = mpn_status() == MPN_CONNECTED;
+    for (int id = 0; id < GTA3MP_MAX_PLAYERS; id++) {
+        remote_ped *r = &g_rp[id];
+        const mpn_remote_t *m = &mpn_remote[id];
+        if (r->ped && !ped_alive(r->ped)) {
+            mp_log("remote %d ped vanished (deleted by game)", id);
+            r->ped = NULL;
+        }
+        int want = connected && have_local && id != mpn_my_id && m->used && m->has_state &&
+                   now - m->t_st < 5000;
+        if (r->ped && (!want || sanitize_model(m->st.model) != sanitize_model(r->model))) {
+            despawn(id);
+            continue;
+        }
+        if (want && !r->ped && now >= r->retry_at) {
+            spawn(id, m, now);
+            continue;
+        }
+        if (r->ped) {
+            int ps = FLD(r->ped, OFF_PED_STATE, int);
+            if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD) {
+                /* killed locally: respawn from the network state */
+                despawn(id);
+                r->retry_at = now + 1000;
+                continue;
+            }
+            apply_state(r, m, now);
+        }
+    }
+    pthread_mutex_unlock(&g_tick_mu);
+}
+
+/* keeps the connection alive while the game loop does not run (menu,
+ * app in background); never touches game objects */
+static void *keepalive_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        usleep(200 * 1000);
+        uint64_t now = now_ms();
+        if (now - g_last_game_tick < 500)
+            continue;
+        pthread_mutex_lock(&g_tick_mu);
+        mpn_tick(now, NULL);
+        pthread_mutex_unlock(&g_tick_mu);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------ */
+/* overlay                                                                  */
+/* ------------------------------------------------------------------------ */
+static float g_text_scale = 1.0f;     /* user multiplier (nativeSetTextScale) */
+
+static void to_u16(const char *s, uint16_t *out, size_t cap)
+{
+    size_t n = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p && n + 1 < cap) {
+        if (*p < 0x80) {
+            out[n++] = *p++;
+        } else {
+            /* the stock font has no glyphs outside ASCII; skip the UTF-8 sequence */
+            p++;
+            while ((*p & 0xC0) == 0x80)
+                p++;
+            out[n++] = '?';
+        }
+    }
+    out[n] = 0;
+}
+
+static void font_begin(float scale, uint32_t color)
+{
+    float H = (float)G.OS_ScreenGetHeight();
+    float base = H / 448.f * g_text_scale * scale;
+    G.CFont_SetBackgroundOff();
+    G.CFont_SetPropOn();
+    G.CFont_SetFontStyle(0);
+    G.CFont_SetScale(base * 0.45f, base * 0.8f);
+    G.CFont_SetColor(color);
+    G.CFont_SetDropShadowPosition(1);
+    G.CFont_SetDropColor(rgba(0, 0, 0, 255));
+    G.CFont_SetRightJustifyOff();
+}
+
+static void draw_text(float x, float y, const char *s)
+{
+    uint16_t w[256];
+    to_u16(s, w, 256);
+    G.CFont_PrintString(x, y, w);
+}
+
+static void draw_overlay(void)
+{
+    float W = (float)G.OS_ScreenGetWidth(), H = (float)G.OS_ScreenGetHeight();
+    uint64_t now = now_ms();
+    char line[200];
+
+    G.CFont_PushState();
+
+    /* status line */
+    int players = 0;
+    for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
+        players += mpn_remote[i].used;
+    font_begin(0.8f, rgba(255, 200, 80, 255));
+    G.CFont_SetCentreOff();
+    G.CFont_SetJustifyOff();
+    G.CFont_SetWrapx(W);
+    if (mpn_status() == MPN_CONNECTED)
+        snprintf(line, sizeof line, "GTA3MP %s  |  %s  |  %d online", GTA3MP_VERSION,
+                 mpn_server_name, players);
+    else if (mpn_status() == MPN_KICKED)
+        snprintf(line, sizeof line, "GTA3MP %s  |  kicked: %s", GTA3MP_VERSION, mpn_kick_reason);
+    else
+        snprintf(line, sizeof line, "GTA3MP %s  |  %s", GTA3MP_VERSION, mpn_status_text());
+    draw_text(W * 0.01f, H * 0.005f, line);
+
+    /* chat: newest at the bottom, fades after 30 s */
+    font_begin(1.0f, rgba(255, 255, 255, 255));
+    float lh = H / 448.f * g_text_scale * 14.f;
+    float y = H * 0.30f;
+    int shown = 0;
+    for (int k = mpn_chat_count; k >= 1; k--) {
+        const mpn_chat_line *l = &mpn_chat[(mpn_chat_head - k + MPN_CHAT_LINES) % MPN_CHAT_LINES];
+        if (now - l->t > 30000)
+            continue;
+        G.CFont_SetColor(l->from == GTA3MP_SERVER_ID ? rgba(255, 220, 120, 255)
+                                                    : rgba(255, 255, 255, 255));
+        draw_text(W * 0.01f, y + lh * shown, l->text);
+        shown++;
+    }
+
+    /* nametags */
+    font_begin(0.9f, rgba(255, 255, 255, 255));
+    G.CFont_SetCentreOn();
+    G.CFont_SetCentreSize(W);
+    for (int id = 0; id < GTA3MP_MAX_PLAYERS; id++) {
+        void *p = g_rp[id].ped;
+        if (!p)
+            continue;
+        float pos[3];
+        ent_get_pos(p, pos);
+        RwV3d in = {pos[0], pos[1], pos[2] + 1.15f}, out;
+        float sw, sh;
+        if (!G.CSprite_CalcScreenCoors(&in, &out, &sw, &sh, 1))
+            continue;
+        if (out.z <= 0.5f || out.z > 80.f)
+            continue;
+        const mpn_remote_t *m = &mpn_remote[id];
+        snprintf(line, sizeof line, "%s (%d) [%u]", m->nick, id, m->st.health);
+        draw_text(out.x, out.y, line);
+    }
+    G.CFont_PopState();
+}
+
+/* ------------------------------------------------------------------------ */
+/* hooks                                                                    */
+/* ------------------------------------------------------------------------ */
+static void (*orig_CGame_Process)(void);
+static void (*orig_CHud_Draw)(void);
+
+static void hook_CGame_Process(void)
+{
+    orig_CGame_Process();
+    mp_frame();
+}
+
+static void hook_CHud_Draw(void)
+{
+    orig_CHud_Draw();
+    pthread_mutex_lock(&g_tick_mu);
+    draw_overlay();
+    pthread_mutex_unlock(&g_tick_mu);
+}
+
+/* ------------------------------------------------------------------------ */
+/* JNI                                                                      */
+/* ------------------------------------------------------------------------ */
+static void jstr(JNIEnv *env, jstring s, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!s)
+        return;
+    const char *c = (*env)->GetStringUTFChars(env, s, NULL);
+    if (c) {
+        snprintf(out, cap, "%s", c);
+        (*env)->ReleaseStringUTFChars(env, s, c);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeInit(JNIEnv *env, jclass cls, jstring dir)
+{
+    (void)cls;
+    char path[512], d[480];
+    jstr(env, dir, d, sizeof d);
+    snprintf(path, sizeof path, "%s/gta3mp.log", d);
+    pthread_mutex_lock(&g_log_mu);
+    if (!g_logf)
+        g_logf = fopen(path, "w");
+    pthread_mutex_unlock(&g_log_mu);
+    mp_log("GTA3MP %s, log file %s, hooks %s", GTA3MP_VERSION, path, g_ok ? "OK" : "FAILED");
+}
+
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeConnect(JNIEnv *env, jclass cls, jstring ip,
+                                                       jint port, jstring nick)
+{
+    (void)cls;
+    char sip[64], snick[64];
+    jstr(env, ip, sip, sizeof sip);
+    jstr(env, nick, snick, sizeof snick);
+    if (!g_ok)
+        return -10;
+    int r = mpn_configure(sip, port, snick, 0);
+    mp_log("connect %s:%d as '%s' -> %d", sip, port, snick, r);
+    return r;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeDisconnect(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    mpn_disconnect();
+}
+
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeChat(JNIEnv *env, jclass cls, jstring text)
+{
+    (void)cls;
+    char t[GTA3MP_CHAT_LEN];
+    jstr(env, text, t, sizeof t);
+    return mpn_send_chat(t);
+}
+
+JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativeStatus(JNIEnv *env, jclass cls)
+{
+    (void)cls;
+    char s[160];
+    if (!g_ok)
+        snprintf(s, sizeof s, "hooks failed - see gta3mp.log");
+    else if (mpn_status() == MPN_CONNECTED)
+        snprintf(s, sizeof s, "connected to %s (id %d)", mpn_server_name, mpn_my_id);
+    else
+        snprintf(s, sizeof s, "%s", mpn_status_text());
+    return (*env)->NewStringUTF(env, s);
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetTextScale(JNIEnv *env, jclass cls, jfloat s)
+{
+    (void)env;
+    (void)cls;
+    if (s > 0.2f && s < 5.f)
+        g_text_scale = s;
+}
+
+JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
+{
+    (void)vm;
+    (void)reserved;
+    mpn_log = mp_log;
+    mp_log("GTA3MP %s loading", GTA3MP_VERSION);
+    if (game_resolve() == 0) {
+        build_remote_vtable();
+        int e = 0;
+        e |= got_hook("_ZN5CGame7ProcessEv", (void *)hook_CGame_Process, (void **)&orig_CGame_Process);
+        e |= got_hook("_ZN4CHud4DrawEv", (void *)hook_CHud_Draw, (void **)&orig_CHud_Draw);
+        g_ok = e == 0;
+        if (g_ok) {
+            pthread_t th;
+            pthread_create(&th, NULL, keepalive_thread, NULL);
+            pthread_detach(th);
+        }
+    }
+    mp_log("init %s (libR1 base %p)", g_ok ? "OK" : "FAILED - multiplayer disabled",
+           (void *)g_r1_base);
+    return JNI_VERSION_1_6;
+}

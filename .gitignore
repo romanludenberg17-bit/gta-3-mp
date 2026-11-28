@@ -1,0 +1,6 @@
+build/
+output/
+tools/cache/
+*.apk
+*.so
+__pycache__/

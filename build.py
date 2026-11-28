@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""GTA3MP: one-command build of the multiplayer client APK + server.
+
+    python3 build.py path/to/GTA-III-v1.9.apk
+
+Input: the user's own GTA III v1.9 APK (arm64-v8a libR1.so). Nothing from the
+game is stored in this repository; the build patches the given APK:
+  * classes.dex : GTA3.<clinit> also loads libgta3mp.so (after libR1.so),
+                  GTA3.onCreate calls com.gta3mp.MP.onCreate(this)
+  * classes2.dex: com.gta3mp.MP (connection dialog, chat button, JNI bridge)
+  * lib/arm64-v8a/libgta3mp.so (client/native + shared/mpnet.c)
+  * lib/armeabi-v7a removed (the multiplayer layer is arm64 only)
+signs it with the public AOSP test key (the same key as the "patched" v1.9
+APK, so it installs over it and keeps the game data) and builds the server.
+
+Outputs (output/):
+  GTA3MP-v<ver>.apk, gta3mp-server (Linux build of the dedicated server)
+"""
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+VERSION_NAME = '0.1.0'
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+BUILD = os.path.join(ROOT, 'build')
+OUT = os.path.join(ROOT, 'output')
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import apksign      # noqa: E402
+import fetch_tools  # noqa: E402
+
+CACHE = fetch_tools.CACHE
+# arm64 libR1.so of GTA III v1.9 that all offsets in client/native/game.h were taken from
+KNOWN_LIBR1_SHA256 = '71ec310e0c0bbc47d5c2bf0153a476ffe3a18c1ce0eb69185e0a7e6a52ff3873'
+
+
+def run(*cmd, **kw):
+    kw.setdefault('check', True)
+    return subprocess.run(list(cmd), **kw)
+
+
+def java(main, *args, cp=None):
+    run('java', '-cp', cp or fetch_tools.jar_classpath(), main, *args,
+        stderr=subprocess.PIPE)
+
+
+def sha256(path):
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def patch_smali(path):
+    s = open(path, encoding='utf-8').read()
+    load_r1 = ('    const-string v0, "R1"\n\n'
+               '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n')
+    if s.count(load_r1) != 1:
+        sys.exit('GTA3.smali: loadLibrary("R1") pattern not found - unsupported APK')
+    s = s.replace(load_r1, load_r1 +
+                  '\n    const-string v0, "gta3mp"\n\n'
+                  '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n')
+
+    m = re.search(r'\.method public onCreate\(Landroid/os/Bundle;\)V\n(.*?)\.end method', s, re.S)
+    if not m:
+        sys.exit('GTA3.smali: onCreate not found')
+    body = m.group(1)
+    sup = ('    invoke-super {p0, p1}, Lcom/wardrumstudios/utils/WarMedia;->onCreate(Landroid/os/Bundle;)V\n\n'
+           '    return-void\n')
+    if body.count(sup) != 1:
+        sys.exit('GTA3.smali: onCreate tail pattern not found')
+    body2 = body.replace(sup, sup.replace(
+        '    return-void\n',
+        '    invoke-static {p0}, Lcom/gta3mp/MP;->onCreate(Landroid/app/Activity;)V\n\n    return-void\n'))
+    s = s[:m.start(1)] + body2 + s[m.end(1):]
+    open(path, 'w', encoding='utf-8').write(s)
+
+
+def build_native(ndk):
+    cc = os.path.join(ndk, 'toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang')
+    out = os.path.join(BUILD, 'libgta3mp.so')
+    run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-std=gnu11', '-fPIC', '-shared',
+        '-fvisibility=hidden', '-fstack-protector-strong',
+        f'-DGTA3MP_VERSION="{VERSION_NAME}"',
+        '-Wl,-z,max-page-size=16384', '-Wl,--gc-sections', '-Wl,-z,relro,-z,now',
+        '-o', out,
+        os.path.join(ROOT, 'client/native/main.c'), os.path.join(ROOT, 'shared/mpnet.c'),
+        '-llog', '-ldl', '-lm')
+    run(os.path.join(ndk, 'toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'), '--strip-unneeded', out)
+    return out
+
+
+def build_java():
+    jb = os.path.join(BUILD, 'java')
+    shutil.rmtree(jb, ignore_errors=True)
+    stubs, classes, dex = (os.path.join(jb, d) for d in ('stubs', 'classes', 'dex'))
+    for d in (stubs, classes, dex):
+        os.makedirs(d)
+    src_stubs = [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(ROOT, 'client/stubs'))
+                 for f in fs if f.endswith('.java')]
+    run('javac', '-nowarn', '-Xlint:-options', '--release', '8', '-d', stubs, *src_stubs)
+    src = [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(ROOT, 'client/java'))
+           for f in fs if f.endswith('.java')]
+    run('javac', '-Xlint:-options', '--release', '8', '-encoding', 'UTF-8', '-cp', stubs,
+        '-d', classes, *src)
+    cls = [os.path.join(r, f) for r, _, fs in os.walk(classes) for f in fs if f.endswith('.class')]
+    java_home = os.path.dirname(os.path.dirname(os.path.realpath(shutil.which('java'))))
+    java('com.android.tools.r8.D8', '--release', '--min-api', '21', '--lib', java_home,
+         '--classpath', stubs, '--output', dex, *cls)
+    return os.path.join(dex, 'classes.dex')
+
+
+def main():
+    if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
+        sys.exit(__doc__)
+    src_apk = sys.argv[1]
+    print(f'== GTA3MP {VERSION_NAME}')
+    fetch_tools.main()
+    ndk = fetch_tools.find_ndk()
+
+    shutil.rmtree(BUILD, ignore_errors=True)
+    os.makedirs(BUILD)
+    os.makedirs(OUT, exist_ok=True)
+    tree = os.path.join(BUILD, 'apk')
+
+    print('-- unpacking', src_apk)
+    with zipfile.ZipFile(src_apk) as z:
+        z.extractall(tree)
+    libr1 = os.path.join(tree, 'lib/arm64-v8a/libR1.so')
+    if not os.path.isfile(libr1):
+        sys.exit('lib/arm64-v8a/libR1.so not found: GTA III v1.9 arm64 APK required')
+    h = sha256(libr1)
+    if h != KNOWN_LIBR1_SHA256:
+        print(f'WARNING: libR1.so sha256 {h} differs from the supported v1.9 build;\n'
+              '         structure offsets may be wrong.')
+    if os.path.exists(os.path.join(tree, 'classes2.dex')):
+        sys.exit('APK already has classes2.dex (already patched?)')
+    for f in os.listdir(os.path.join(tree, 'META-INF')):
+        if apksign._is_sig_file('META-INF/' + f):
+            os.unlink(os.path.join(tree, 'META-INF', f))
+
+    print('-- patching classes.dex')
+    smali_dir = os.path.join(BUILD, 'smali')
+    java('com.android.tools.smali.baksmali.Main', 'd', os.path.join(tree, 'classes.dex'), '-o', smali_dir)
+    patch_smali(os.path.join(smali_dir, 'com/rockstar/gta3/GTA3.smali'))
+    java('com.android.tools.smali.smali.Main', 'a', smali_dir, '-o', os.path.join(tree, 'classes.dex'))
+
+    print('-- building classes2.dex (com.gta3mp.MP)')
+    shutil.copy(build_java(), os.path.join(tree, 'classes2.dex'))
+
+    print('-- building libgta3mp.so')
+    so = build_native(ndk)
+    shutil.copy(so, os.path.join(tree, 'lib/arm64-v8a/libgta3mp.so'))
+    shutil.rmtree(os.path.join(tree, 'lib/armeabi-v7a'), ignore_errors=True)
+
+    print('-- signing')
+    out_apk = os.path.join(OUT, f'GTA3MP-v{VERSION_NAME}.apk')
+    apksign.build_and_sign(tree, out_apk, os.path.join(CACHE, 'testkey.key.pem'),
+                           os.path.join(CACHE, 'testkey.x509.pem'))
+
+    print('-- verifying')
+    vdir = os.path.join(BUILD, 'verify')
+    os.makedirs(vdir)
+    cp = os.path.join(CACHE, 'apksig-8.5.2.jar')
+    run('javac', '-Xlint:-options', '-cp', cp, '-d', vdir, os.path.join(ROOT, 'tools/verify/VerifyApk.java'))
+    r = run('java', '-cp', cp + os.pathsep + vdir, 'VerifyApk', out_apk, capture_output=True, text=True,
+            check=False)
+    print('  ' + r.stdout.strip().replace('\n', '\n  '))
+    if r.returncode != 0 or 'cert_sha256=' + fetch_tools.TESTKEY_CERT_SHA256 not in r.stdout:
+        sys.exit('signature verification failed')
+    with zipfile.ZipFile(out_apk) as z:
+        names = set(z.namelist())
+        assert z.testzip() is None
+        for need in ('classes.dex', 'classes2.dex', 'lib/arm64-v8a/libR1.so', 'lib/arm64-v8a/libgta3mp.so'):
+            assert need in names, need
+        dex = z.read('classes.dex')
+        assert b'gta3mp' in dex and b'Lcom/gta3mp/MP;' in dex, 'smali patch missing'
+    needed = subprocess.check_output(['readelf', '-d', so], text=True)
+    libs = sorted(re.findall(r'Shared library: \[(.+?)\]', needed))
+    assert libs == ['libc.so', 'libdl.so', 'liblog.so', 'libm.so'], libs
+
+    print('-- building server')
+    run('cc', '-O2', '-Wall', '-Wextra', '-std=c11', '-static', '-o', os.path.join(OUT, 'gta3mp-server'),
+        os.path.join(ROOT, 'server/gta3mp_server.c'), '-lm')
+
+    print(f'\nOK: {out_apk} ({os.path.getsize(out_apk) // 1024} KiB)')
+
+
+if __name__ == '__main__':
+    main()
