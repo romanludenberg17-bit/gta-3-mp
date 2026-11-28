@@ -1,7 +1,7 @@
 /*
  * GTA3MP dedicated server.
  *
- *   cc -O2 -o gta3mp-server server/gta3mp_server.c server/upnp.c -lm -lpthread
+ *   cc -O2 -o gta3mp-server server/gta3mp_server.c server/upnp.c server/script.c server/lua/[all].c -lm -lpthread
  *   x86_64-w64-mingw32-gcc -O2 -static -o gta3mp-server.exe server/gta3mp_server.c \
  *       server/upnp.c -lws2_32
  *   ./gta3mp-server [-p port] [-n "Server name"] [-m max_players] [-bot] [-upnp] [-noip]
@@ -15,6 +15,7 @@
  * real player, so the client can be tested with a single phone.
  * -upnp opens the port on the router (UPnP IGD) and closes it on exit.
  * -noip skips the public IP lookup (http://api.ipify.org).
+ * -script runs a Lua game mode (default gamemodes/rp/main.lua if present).
  */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
@@ -32,46 +33,39 @@
 #include <time.h>
 
 #include "../shared/protocol.h"
-
-#define CHAT_QUEUE   32
-#define CHAT_RESEND_MS 250
-#define CHAT_MAX_TRIES 20
-#define CHAT_DEDUP   64
-
-typedef struct {
-    uint32_t msg_id;
-    uint8_t  from;
-    uint64_t next_send;
-    int      tries;
-    char     text[GTA3MP_CHAT_LEN];
-} out_chat;
+#include "../shared/reliable.h"
+#include "server.h"
 
 typedef struct {
     int      used;
     int      is_bot;     /* server-side test bot (-bot): no address, never times out */
     struct sockaddr_in addr;
+    uint32_t session;
     char     nick[GTA3MP_NICK_LEN];
     uint16_t model;
     uint64_t last_seen;
     uint32_t last_seq;
     int      has_state;
     mp_state st;
-    /* reliable chat towards this client */
-    uint32_t next_chat_id;
-    out_chat q[CHAT_QUEUE];
-    int      q_len;
-    /* dedup of chat ids received from this client */
-    uint32_t seen_ids[CHAT_DEDUP];
-    int      seen_pos;
+    rel_chan rel;        /* reliable RPCs both ways */
 } client_t;
 
+typedef struct {
+    int   used;
+    float x, y, z, radius;
+    uint8_t color, sprite, flags;
+} marker_t;
+
+#define MAX_MARKERS 512
+
 static client_t g_cl[GTA3MP_MAX_PLAYERS];
+static marker_t g_markers[MAX_MARKERS];
 static int g_max = GTA3MP_MAX_PLAYERS;
 static sock_t g_sock = SOCK_INVALID;
 static char g_name[32] = "GTA3MP Server";
 static volatile sig_atomic_t g_quit;
 
-static void logf_(const char *fmt, ...)
+void logf_(const char *fmt, ...)
 {
     char tbuf[32];
     time_t t = time(NULL);
@@ -105,30 +99,98 @@ static int find_client(const struct sockaddr_in *a)
     return -1;
 }
 
-static void queue_chat(int to, uint8_t from, const char *text)
+/* ---- API for script.c -------------------------------------------------- */
+uint64_t srv_now(void) { return now_ms(); }
+int srv_max_players(void) { return g_max; }
+int srv_connected(int id) { return id >= 0 && id < g_max && g_cl[id].used; }
+int srv_is_bot(int id) { return srv_connected(id) && g_cl[id].is_bot; }
+const char *srv_nick(int id) { return srv_connected(id) ? g_cl[id].nick : ""; }
+const mp_state *srv_state(int id)
 {
-    client_t *c = &g_cl[to];
-    if (!c->used)
+    return srv_connected(id) && g_cl[id].has_state ? &g_cl[id].st : NULL;
+}
+const char *srv_ip(int id)
+{
+    static char ip[INET_ADDRSTRLEN];
+    if (!srv_connected(id))
+        return "";
+    inet_ntop(AF_INET, &g_cl[id].addr.sin_addr, ip, sizeof ip);
+    return ip;
+}
+
+void srv_rpc(int id, const void *data, size_t len)
+{
+    if (id < 0) {
+        for (int i = 0; i < g_max; i++)
+            if (g_cl[i].used && !g_cl[i].is_bot)
+                rel_send(&g_cl[i].rel, data, len);
         return;
-    if (c->q_len == CHAT_QUEUE) {            /* drop oldest */
-        memmove(&c->q[0], &c->q[1], sizeof(out_chat) * (CHAT_QUEUE - 1));
-        c->q_len--;
     }
-    out_chat *m = &c->q[c->q_len++];
-    m->msg_id = ++c->next_chat_id;
-    m->from = from;
-    m->next_send = 0;
-    m->tries = 0;
-    snprintf(m->text, sizeof m->text, "%s", text);
+    if (srv_connected(id) && !g_cl[id].is_bot && rel_send(&g_cl[id].rel, data, len) != 0)
+        logf_("player %d: RPC queue full, message dropped", id);
 }
 
-static void broadcast_chat(uint8_t from, const char *text)
+void srv_chat(int to, uint8_t from, uint32_t color, const char *text)
 {
-    for (int i = 0; i < g_max; i++)
-        if (g_cl[i].used)
-            queue_chat(i, from, text);
+    rpc_w w;
+    rpc_begin(&w, RPC_S_CHAT);
+    rpc_u8(&w, from);
+    rpc_u32(&w, color);
+    rpc_str(&w, text);
+    srv_rpc(to, w.buf, w.n);
 }
 
+static void marker_rpc(rpc_w *w, int id)
+{
+    const marker_t *m = &g_markers[id];
+    rpc_begin(w, RPC_S_MARKER);
+    rpc_u16(w, (uint16_t)id);
+    rpc_f32(w, m->x);
+    rpc_f32(w, m->y);
+    rpc_f32(w, m->z);
+    rpc_f32(w, m->radius);
+    rpc_u8(w, m->color);
+    rpc_u8(w, m->sprite);
+    rpc_u8(w, m->flags);
+}
+
+int srv_marker_set(int id, float x, float y, float z, float radius, int color, int sprite, int flags)
+{
+    if (id < 0 || id >= MAX_MARKERS)
+        return -1;
+    marker_t *m = &g_markers[id];
+    m->used = 1;
+    m->x = x; m->y = y; m->z = z; m->radius = radius;
+    m->color = (uint8_t)color; m->sprite = (uint8_t)sprite; m->flags = (uint8_t)flags;
+    rpc_w w;
+    marker_rpc(&w, id);
+    srv_rpc(-1, w.buf, w.n);
+    return 0;
+}
+
+void srv_marker_del(int id)
+{
+    if (id < 0 || id >= MAX_MARKERS || !g_markers[id].used)
+        return;
+    g_markers[id].used = 0;
+    rpc_w w;
+    rpc_begin(&w, RPC_S_MARKER_DEL);
+    rpc_u16(&w, (uint16_t)id);
+    srv_rpc(-1, w.buf, w.n);
+}
+
+void srv_send_markers(int to)
+{
+    for (int i = 0; i < MAX_MARKERS; i++) {
+        if (!g_markers[i].used)
+            continue;
+        rpc_w w;
+        marker_rpc(&w, i);
+        srv_rpc(to, w.buf, w.n);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
 static void send_roster_to(int to)
 {
     pkt_s_roster r;
@@ -154,25 +216,35 @@ static void send_roster_all(void)
 
 static void drop_client(int i, const char *why)
 {
-    char msg[GTA3MP_CHAT_LEN];
     if (!g_cl[i].used)
         return;
     logf_("player %d '%s' left (%s)", i, g_cl[i].nick, why);
-    snprintf(msg, sizeof msg, "%s left the server (%s)", g_cl[i].nick, why);
+    script_on_disconnect(i, why);
     memset(&g_cl[i], 0, sizeof g_cl[i]);
-    broadcast_chat(GTA3MP_SERVER_ID, msg);
     send_roster_all();
 }
 
-static void kick_client(int i, const char *reason)
+void srv_kick(int i, const char *reason)
 {
     pkt_s_kick k;
-    if (!g_cl[i].used)
+    if (!srv_connected(i))
         return;
     mp_hdr_init(&k.h, PKT_S_KICK);
     snprintf(k.reason, sizeof k.reason, "%s", reason);
     send_to(&g_cl[i].addr, &k, sizeof k);
     drop_client(i, "kicked");
+}
+
+static void send_welcome(int id)
+{
+    pkt_s_welcome w;
+    mp_hdr_init(&w.h, PKT_S_WELCOME);
+    w.your_id = (uint8_t)id;
+    w.max_players = (uint8_t)g_max;
+    memset(w.server_name, 0, sizeof w.server_name);
+    snprintf(w.server_name, sizeof w.server_name, "%s", g_name);
+    send_to(&g_cl[id].addr, &w, sizeof w);
+    send_roster_to(id);
 }
 
 static void handle_join(const struct sockaddr_in *from, const pkt_c_join *j)
@@ -195,47 +267,45 @@ static void handle_join(const struct sockaddr_in *from, const pkt_c_join *j)
     }
 
     int id = find_client(from);
-    if (id >= 0)
-        g_cl[id].last_seen = now_ms();     /* repeated JOIN = WELCOME got lost, still alive */
-    if (id < 0) {
-        for (int i = 0; i < g_max; i++) {
-            if (g_cl[i].used && strcmp(g_cl[i].nick, nick) == 0) {
-                d.reason = DENY_BAD_NICK;     /* nick already taken */
-                send_to(from, &d, sizeof d);
-                return;
-            }
-        }
-        for (int i = 0; i < g_max && id < 0; i++)
-            if (!g_cl[i].used)
-                id = i;
-        if (id < 0) {
-            d.reason = DENY_FULL;
+    if (id >= 0 && g_cl[id].session != j->session)
+        drop_client(id, "reconnect");      /* same address, new session */
+    else if (id >= 0) {
+        g_cl[id].last_seen = now_ms();     /* WELCOME got lost: send it again */
+        send_welcome(id);
+        return;
+    }
+    for (int i = 0; i < g_max; i++) {
+        if (g_cl[i].used && strcmp(g_cl[i].nick, nick) == 0) {
+            d.reason = DENY_BAD_NICK;     /* nick already taken */
             send_to(from, &d, sizeof d);
             return;
         }
-        memset(&g_cl[id], 0, sizeof g_cl[id]);
-        g_cl[id].used = 1;
-        g_cl[id].addr = *from;
-        memcpy(g_cl[id].nick, nick, sizeof nick);
-        g_cl[id].model = j->model;
-        g_cl[id].last_seen = now_ms();
-        char ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &from->sin_addr, ip, sizeof ip);
-        logf_("player %d '%s' joined from %s:%u", id, nick, ip, ntohs(from->sin_port));
-        char msg[GTA3MP_CHAT_LEN];
-        snprintf(msg, sizeof msg, "%s joined the server", nick);
-        broadcast_chat(GTA3MP_SERVER_ID, msg);
-        send_roster_all();
     }
-    /* (re)send WELCOME: the client repeats JOIN until it gets one */
-    pkt_s_welcome w;
-    mp_hdr_init(&w.h, PKT_S_WELCOME);
-    w.your_id = (uint8_t)id;
-    w.max_players = (uint8_t)g_max;
-    memset(w.server_name, 0, sizeof w.server_name);
-    snprintf(w.server_name, sizeof w.server_name, "%s", g_name);
-    send_to(from, &w, sizeof w);
-    send_roster_to(id);
+    id = -1;
+    for (int i = 0; i < g_max && id < 0; i++)
+        if (!g_cl[i].used)
+            id = i;
+    if (id < 0) {
+        d.reason = DENY_FULL;
+        send_to(from, &d, sizeof d);
+        return;
+    }
+    client_t *c = &g_cl[id];
+    memset(c, 0, sizeof *c);
+    c->used = 1;
+    c->addr = *from;
+    c->session = j->session;
+    memcpy(c->nick, nick, sizeof nick);
+    c->model = j->model;
+    c->last_seen = now_ms();
+    rel_reset(&c->rel);
+    char ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &from->sin_addr, ip, sizeof ip);
+    logf_("player %d '%s' joined from %s:%u", id, nick, ip, ntohs(from->sin_port));
+    send_welcome(id);
+    send_roster_all();
+    srv_send_markers(id);
+    script_on_connect(id);
 }
 
 static void handle_sync(int id, const pkt_c_sync *s)
@@ -259,33 +329,66 @@ static void handle_sync(int id, const pkt_c_sync *s)
             send_to(&g_cl[i].addr, &o, sizeof o);
 }
 
-static void handle_chat(int id, const pkt_c_chat *m, size_t len)
+static void copy_text(char *dst, size_t cap, const char *src)
 {
-    client_t *c = &g_cl[id];
-    pkt_chat_ack a;
-    mp_hdr_init(&a.h, PKT_S_CHAT_ACK);
-    a.msg_id = m->msg_id;
-    send_to(&c->addr, &a, sizeof a);
+    size_t l = strlen(src);
+    if (l >= cap)
+        l = cap - 1;
+    memcpy(dst, src, l);
+    dst[l] = 0;
+}
 
-    for (int i = 0; i < CHAT_DEDUP; i++)
-        if (c->seen_ids[i] == m->msg_id)
-            return;                                 /* duplicate */
-    c->seen_ids[c->seen_pos] = m->msg_id;
-    c->seen_pos = (c->seen_pos + 1) % CHAT_DEDUP;
-
-    char text[GTA3MP_CHAT_LEN];
-    size_t tl = len - (sizeof(pkt_c_chat) - GTA3MP_CHAT_LEN);
-    if (tl >= GTA3MP_CHAT_LEN)
-        tl = GTA3MP_CHAT_LEN - 1;
-    memcpy(text, m->text, tl);
-    text[tl] = 0;
-    for (char *p = text; *p; p++)
-        if ((unsigned char)*p < 0x20)
+static void clean_text(char *t)
+{
+    for (unsigned char *p = (unsigned char *)t; *p; p++)
+        if (*p < 0x20)
             *p = ' ';
-    if (!text[0])
-        return;
-    logf_("<%s> %s", c->nick, text);
-    broadcast_chat((uint8_t)id, text);
+}
+
+static void handle_rpc(int id, const uint8_t *d, size_t n)
+{
+    rpc_r r;
+    rpc_rinit(&r, d, n);
+    switch (d[0]) {
+    case RPC_C_CHAT: {
+        char text[GTA3MP_CHAT_LEN];
+        copy_text(text, sizeof text, rpc_rstr(&r));
+        clean_text(text);
+        if (r.err || !text[0])
+            return;
+        if (text[0] == '/') {
+            logf_("%s: %s", g_cl[id].nick, text);
+            script_on_command(id, text);
+        } else if (script_on_text(id, text)) {
+            logf_("<%s> %s", g_cl[id].nick, text);
+            srv_chat(-1, (uint8_t)id, 0xFFFFFFFFu, text);
+        }
+        break;
+    }
+    case RPC_C_DIALOG: {
+        int dialog = rpc_ru16(&r);
+        int button = rpc_ru8(&r);
+        int item = rpc_ri16(&r);
+        char input[GTA3MP_CHAT_LEN];
+        copy_text(input, sizeof input, rpc_rstr(&r));
+        if (!r.err)
+            script_on_dialog(id, dialog, button, item, input);
+        break;
+    }
+    case RPC_C_MARKER_IN:
+    case RPC_C_MARKER_OUT: {
+        int m = rpc_ru16(&r);
+        if (!r.err)
+            script_on_marker(id, m, d[0] == RPC_C_MARKER_IN);
+        break;
+    }
+    case RPC_C_DEATH:
+        script_on_death(id);
+        break;
+    case RPC_C_SPAWN:
+        script_on_spawn(id);
+        break;
+    }
 }
 
 static void handle_packet(const struct sockaddr_in *from, const uint8_t *buf, size_t n)
@@ -299,34 +402,40 @@ static void handle_packet(const struct sockaddr_in *from, const uint8_t *buf, si
     if (h->type == PKT_C_JOIN) {
         if (n >= sizeof(pkt_c_join))
             handle_join(from, (const pkt_c_join *)buf);
+        else if (n >= sizeof(mp_hdr) + 2) {          /* old client: tell it to update */
+            pkt_s_deny d;
+            mp_hdr_init(&d.h, PKT_S_DENY);
+            d.reason = DENY_VERSION;
+            send_to(from, &d, sizeof d);
+        }
         return;
     }
     int id = find_client(from);
     if (id < 0)
         return;
-    g_cl[id].last_seen = now_ms();
+    client_t *c = &g_cl[id];
+    c->last_seen = now_ms();
 
     switch (h->type) {
     case PKT_C_SYNC:
         if (n >= sizeof(pkt_c_sync))
             handle_sync(id, (const pkt_c_sync *)buf);
         break;
-    case PKT_C_CHAT:
-        if (n > sizeof(pkt_c_chat) - GTA3MP_CHAT_LEN && n <= sizeof(pkt_c_chat))
-            handle_chat(id, (const pkt_c_chat *)buf, n);
+    case PKT_C_REL: {
+        const uint8_t *d;
+        size_t dl;
+        int ok = rel_accept(&c->rel, buf, n, &d, &dl);
+        pkt_rel_ack a;
+        mp_hdr_init(&a.h, PKT_S_REL_ACK);
+        a.ack = rel_ack_value(&c->rel);
+        send_to(&c->addr, &a, sizeof a);
+        if (ok)
+            handle_rpc(id, d, dl);           /* may drop the client */
         break;
-    case PKT_C_CHAT_ACK:
-        if (n >= sizeof(pkt_chat_ack)) {
-            const pkt_chat_ack *a = (const pkt_chat_ack *)buf;
-            client_t *c = &g_cl[id];
-            for (int i = 0; i < c->q_len; i++) {
-                if (c->q[i].msg_id == a->msg_id) {
-                    memmove(&c->q[i], &c->q[i + 1], sizeof(out_chat) * (c->q_len - i - 1));
-                    c->q_len--;
-                    break;
-                }
-            }
-        }
+    }
+    case PKT_C_REL_ACK:
+        if (n >= sizeof(pkt_rel_ack))
+            rel_on_ack(&c->rel, ((const pkt_rel_ack *)buf)->ack);
         break;
     case PKT_C_LEAVE:
         drop_client(id, "quit");
@@ -334,33 +443,16 @@ static void handle_packet(const struct sockaddr_in *from, const uint8_t *buf, si
     }
 }
 
-static void pump_chat(uint64_t t)
+static void emit_to(void *ctx, const void *p, size_t n)
 {
-    for (int i = 0; i < g_max; i++) {
-        client_t *c = &g_cl[i];
-        if (!c->used)
-            continue;
-        for (int k = 0; k < c->q_len; k++) {
-            out_chat *m = &c->q[k];
-            if (m->next_send > t)
-                continue;
-            if (m->tries >= CHAT_MAX_TRIES) {
-                memmove(&c->q[k], &c->q[k + 1], sizeof(out_chat) * (c->q_len - k - 1));
-                c->q_len--;
-                k--;
-                continue;
-            }
-            pkt_s_chat p;
-            mp_hdr_init(&p.h, PKT_S_CHAT);
-            p.msg_id = m->msg_id;
-            p.from = m->from;
-            size_t tl = strlen(m->text);
-            memcpy(p.text, m->text, tl + 1);
-            send_to(&c->addr, &p, CHAT_PKT_SIZE(tl));
-            m->tries++;
-            m->next_send = t + CHAT_RESEND_MS;
-        }
-    }
+    send_to((const struct sockaddr_in *)ctx, p, n);
+}
+
+static void pump_rel(uint64_t t)
+{
+    for (int i = 0; i < g_max; i++)
+        if (g_cl[i].used && !g_cl[i].is_bot)
+            rel_pump(&g_cl[i].rel, t, PKT_S_REL, emit_to, &g_cl[i].addr);
 }
 
 static int g_bot = -1;
@@ -441,13 +533,13 @@ static void console_line(char *line)
         if (id >= 0 && id < g_max) {
             if (id == g_bot)
                 g_bot = -1;
-            kick_client(id, "Kicked by server");
+            srv_kick(id, "Kicked by server");
         }
     } else if (strcmp(line, "/quit") == 0) {
         g_quit = 1;
-    } else {
+    } else if (!script_on_console(line)) {
         logf_("<server> %s", line);
-        broadcast_chat(GTA3MP_SERVER_ID, line);
+        srv_chat(-1, GTA3MP_SERVER_ID, 0xFFDC78FFu, line);
     }
 }
 
@@ -555,6 +647,8 @@ static sock_t open_server_socket(int port)
 int main(int argc, char **argv)
 {
     int port = GTA3MP_DEFAULT_PORT, want_bot = 0, use_upnp = 0, ask_ip = 1;
+    const char *script = "gamemodes/rp/main.lua";
+    int script_given = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc)
             port = atoi(argv[++i]);
@@ -570,10 +664,16 @@ int main(int argc, char **argv)
             use_upnp = 1;
         } else if (!strcmp(argv[i], "-noip")) {
             ask_ip = 0;
+        } else if (!strcmp(argv[i], "-script") && i + 1 < argc) {
+            script = argv[++i];
+            script_given = 1;
+        } else if (!strcmp(argv[i], "-noscript")) {
+            script = NULL;
         } else if (!strcmp(argv[i], "-bind") && i + 1 < argc) {
             snprintf(g_bind_ip, sizeof g_bind_ip, "%s", argv[++i]);
         } else {
-            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot] [-upnp] [-noip] [-bind ip]\n",
+            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot] [-upnp] [-noip] [-bind ip]\n"
+                    "          [-script path/main.lua | -noscript]\n",
                     argv[0]);
             return 1;
         }
@@ -611,6 +711,19 @@ int main(int argc, char **argv)
           GTA3MP_PROTO_VERSION, g_max);
 
     print_banner(port, use_upnp, ask_ip);
+    if (script) {
+        FILE *f = fopen(script, "r");
+        if (f) {
+            fclose(f);
+            if (script_load(script) != 0 && script_given)
+                return 1;
+        } else if (script_given) {
+            fprintf(stderr, "script %s not found\n", script);
+            return 1;
+        } else {
+            logf_("no game mode (%s not found): plain free roam", script);
+        }
+    }
     if (want_bot)
         bot_start();
     console_start();
@@ -639,12 +752,14 @@ int main(int argc, char **argv)
             send_roster_all();
             next_roster = t + GTA3MP_ROSTER_MS;
         }
-        pump_chat(t);
         bot_tick(t);
+        script_tick(t);
+        pump_rel(t);
     }
     for (int i = 0; i < g_max; i++)
         if (g_cl[i].used && !g_cl[i].is_bot)
-            kick_client(i, "Server shutting down");
+            srv_kick(i, "Server shutting down");
+    script_shutdown();
     if (g_upnp.mapped_port) {
         upnp_close_port(&g_upnp);
         logf_("UPnP: port mapping removed");

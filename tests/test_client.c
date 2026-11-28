@@ -113,6 +113,18 @@ static void f_fade(void *c, float t, short d) { (void)c; (void)t; if (d == 1) n_
 static void f_clock(uint8_t h, uint8_t m) { (void)h; (void)m; }
 static void f_wanted(void *p, int l) { (void)p; (void)l; }
 
+/* RPC fakes */
+static int n_blips, n_blip_clear, n_sprite, n_override, blip_counter = 0x10000;
+static int f_blip(int type, float x, float y, float z, uint32_t c, int disp)
+{
+    (void)type; (void)x; (void)y; (void)z; (void)c; (void)disp;
+    n_blips++;
+    return blip_counter++;
+}
+static void f_blip_clear(int h) { (void)h; n_blip_clear++; }
+static void f_sprite(int h, int s) { (void)h; if (s == 17) n_sprite++; }
+static void f_override(const float *p, float h) { (void)p; (void)h; n_override++; }
+
 static void f_a2u(const char *a, uint16_t *u) { while ((*u++ = (uint8_t)*a++)) ; }
 static int f_w(void) { return 2400; }
 static int f_h(void) { return 1080; }
@@ -189,6 +201,10 @@ static void setup_fake_game(void)
     G.CRestart_PoliceRestartPoints = fake_pol;
     G.CWorld_Players = fake_players;
     G.CWorld_PlayerInFocus = &fake_focus;
+    G.CRadar_SetCoordBlip = f_blip;
+    G.CRadar_ClearBlip = f_blip_clear;
+    G.CRadar_SetBlipSprite = f_sprite;
+    G.CRestart_OverrideNextRestart = f_override;
     build_remote_vtable();
     float lp[3] = {10, 20, 30};
     ent_set_pos(local_ped, lp);
@@ -348,12 +364,14 @@ static int test_crash_report(void)
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s gta3mp-server libfake_r1.so\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s gta3mp-server libfake_r1.so rpc_test.lua\n", argv[0]);
         return 2;
     }
     g_test_verbose = getenv("VERBOSE") != NULL;
     mpn_log = mp_log;
+    mpn_rpc_cb = rpcc_on_rpc;
+    mpn_session_cb = rpcc_on_session;
     setup_fake_game();
     if (test_got_hook(argv[2]) || test_crash_report() || test_freeroam())
         return 1;
@@ -368,7 +386,7 @@ int main(int argc, char **argv)
         dup2(fd, 0);
         if (!g_test_verbose)
             dup2(fd, 1);
-        execl(argv[1], argv[1], "-p", ports, "-n", "GlueTest", (char *)NULL);
+        execl(argv[1], argv[1], "-p", ports, "-n", "GlueTest", "-script", argv[3], (char *)NULL);
         _exit(127);
     }
     sleep_ms(300);
@@ -427,6 +445,52 @@ int main(int argc, char **argv)
     CHECK(find_remote() < 0);
     CHECK(n_removeped == removed_before + 2);
     printf("  leave -> despawn: OK\n");
+
+    /* server RPCs (tests/rpc_test.lua) */
+    {
+        uint8_t *pi = fake_players;
+        CHECK(FLD(pi, OFF_PI_MONEY, int32_t) == 1234 && FLD(pi, OFF_PI_MONEY_SHOWN, int32_t) == 1234);
+        CHECK(n_blips >= 1 && n_sprite >= 1);
+        char ev[1400];
+        int got_d = 0, got_t = 0;
+        while (rpcc_poll_ui(ev, sizeof ev)) {
+            if (!strcmp(ev, "D\x1f" "7\x1f" "2\x1fСписок\x1fодин\nдва\x1fOK\x1fНет"))
+                got_d = 1;
+            if (!strcmp(ev, "T\x1f" "1500\x1f" "0\x1fПривет"))
+                got_t = 1;
+        }
+        CHECK(got_d && got_t);
+        /* the local ped stands at (10, 20, 30) = marker 5 */
+        int found = 0;
+        for (int k = 0; k < mpn_chat_count; k++)
+            if (strstr(mpn_chat[k].text, "entered 5")) found = 1;
+        CHECK(found);
+        rpcc_dialog_response(7, 1, 1, "два");
+        mpn_send_chat("/tp");
+        mpn_send_chat("/hp");
+        run_frames(600);
+        found = 0;
+        for (int k = 0; k < mpn_chat_count; k++)
+            if (strstr(mpn_chat[k].text, "dlg 7 true 1 два")) found = 1;
+        CHECK(found);
+        float p[3];
+        ent_get_pos(local_ped, p);
+        CHECK(p[0] == 100.f && p[1] == 200.f && p[2] == 15.f);
+        CHECK(FLD(local_ped, OFF_PED_HEALTH, float) == 55.f && FLD(local_ped, OFF_PED_ARMOUR, float) == 40.f);
+        /* death -> RPC_C_DEATH, respawn -> RPC_C_SPAWN */
+        FLD(local_ped, OFF_PED_STATE, int) = PED_STATE_DEAD;
+        run_frames(400);
+        FLD(local_ped, OFF_PED_STATE, int) = 1;
+        run_frames(400);
+        int died = 0, spawned = 0;
+        for (int k = 0; k < mpn_chat_count; k++) {
+            if (strstr(mpn_chat[k].text, "you died")) died = 1;
+            if (strstr(mpn_chat[k].text, "spawned")) spawned = 1;
+        }
+        CHECK(died && spawned);
+        ent_set_pos(local_ped, (float[3]){10, 20, 30});
+        printf("  server RPCs (money, marker, dialog, gametext, pos, health, death): OK\n");
+    }
 
     /* chat round trip through the server */
     CHECK(mpn_send_chat("hello world") == 0);

@@ -1,0 +1,295 @@
+/*
+ * RP game mode integration test: real server + Lua game mode (copied into a
+ * temp dir by run_tests.py) and a client built on shared/mpnet.c.
+ *
+ *   test_rp <server binary> <game mode dir>
+ */
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../shared/mpnet.h"
+#include "../shared/reliable.h"
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void sleep_ms(int ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+/* what the client received */
+static int last_dialog = -1, last_style, dialogs_seen;
+static char last_dialog_text[1200];
+static int32_t money = -1;
+static int markers[512], marker_color[512];
+static int gametexts;
+static int pos_set;
+
+static void on_rpc(const uint8_t *d, size_t n)
+{
+    rpc_r r;
+    rpc_rinit(&r, d, n);
+    switch (d[0]) {
+    case RPC_S_DIALOG:
+        last_dialog = rpc_ru16(&r);
+        last_style = rpc_ru8(&r);
+        rpc_rstr(&r);
+        snprintf(last_dialog_text, sizeof last_dialog_text, "%s", rpc_rstr(&r));
+        dialogs_seen++;
+        break;
+    case RPC_S_MONEY:
+        money = rpc_ri32(&r);
+        break;
+    case RPC_S_MARKER: {
+        int id = rpc_ru16(&r);
+        rpc_rf32(&r); rpc_rf32(&r); rpc_rf32(&r); rpc_rf32(&r);
+        int color = rpc_ru8(&r);
+        if (id < 512) { markers[id] = 1; marker_color[id] = color; }
+        break;
+    }
+    case RPC_S_MARKER_DEL: {
+        int id = rpc_ru16(&r);
+        if (id < 512) markers[id] = 0;
+        break;
+    }
+    case RPC_S_GAMETEXT:
+        gametexts++;
+        break;
+    case RPC_S_POS:
+        pos_set++;
+        break;
+    }
+}
+
+static mp_state me;
+
+static void pump(int ms)
+{
+    uint64_t t0 = now_ms();
+    do {
+        mpn_tick(now_ms(), &me);
+        sleep_ms(5);
+    } while (now_ms() - t0 < (uint64_t)ms);
+}
+
+static int chat_has(const char *s)
+{
+    for (int k = 0; k < mpn_chat_count; k++)
+        if (strstr(mpn_chat[k].text, s))
+            return 1;
+    return 0;
+}
+
+static void answer(int dialog, int button, int item, const char *text)
+{
+    rpc_w w;
+    rpc_begin(&w, RPC_C_DIALOG);
+    rpc_u16(&w, (uint16_t)dialog);
+    rpc_u8(&w, (uint8_t)button);
+    rpc_i16(&w, (int16_t)item);
+    rpc_str(&w, text);
+    mpn_send_rpc(w.buf, w.n);
+}
+
+static void marker(int id, int in)
+{
+    rpc_w w;
+    rpc_begin(&w, in ? RPC_C_MARKER_IN : RPC_C_MARKER_OUT);
+    rpc_u16(&w, (uint16_t)id);
+    mpn_send_rpc(w.buf, w.n);
+}
+
+#define WAIT(cond, ms) do { uint64_t _t = now_ms(); \
+        while (!(cond) && now_ms() - _t < (ms)) pump(20); } while (0)
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "CHECK failed line %d: %s (dialog %d, money %d)\n", \
+        __LINE__, #c, last_dialog, money); fail = 1; goto out; } } while (0)
+
+int main(int argc, char **argv)
+{
+    if (argc < 3)
+        return 2;
+    srand((unsigned)getpid());
+    int port = 20000 + rand() % 20000, fail = 0;
+    char ports[16];
+    snprintf(ports, sizeof ports, "%d", port);
+    int pipefd[2];
+    char srvbin[4096];
+    if (pipe(pipefd) != 0 || !realpath(argv[1], srvbin))
+        return 2;
+    pid_t srv = fork();
+    if (srv == 0) {
+        dup2(pipefd[0], 0);
+        close(pipefd[1]);
+        if (chdir(argv[2]) != 0)
+            _exit(126);
+        if (!getenv("VERBOSE") && !freopen("/dev/null", "w", stdout))
+            _exit(126);
+        execl(srvbin, srvbin, "-p", ports, "-noip", "-script", "main.lua", (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[0]);
+    FILE *console = fdopen(pipefd[1], "w");
+    sleep_ms(500);
+
+    mpn_rpc_cb = on_rpc;
+    me.pos[0] = 1144; me.pos[1] = -596; me.pos[2] = 14; me.health = 100;
+
+    /* ---- register ---- */
+    mpn_configure("127.0.0.1", port, "Tester", 0);
+    WAIT(last_dialog == 2, 3000);
+    CHECK(mpn_status() == MPN_CONNECTED && last_dialog == 2 && last_style == DIALOG_PASSWORD);
+    answer(2, 1, -1, "secret1");
+    WAIT(money == 500, 3000);
+    CHECK(money == 500);
+    WAIT(chat_has("Аккаунт создан"), 2000);
+    CHECK(chat_has("Аккаунт создан") && gametexts >= 1);
+    int nm = 0;
+    for (int i = 0; i < 400; i++)
+        nm += markers[i];
+    CHECK(nm == 1 + 7 + 5 + 3);
+    printf("  register + markers: OK\n");
+
+    /* ---- commands ---- */
+    mpn_send_chat("/stats");
+    WAIT(last_dialog == 11, 2000);
+    CHECK(last_dialog == 11 && strstr(last_dialog_text, "$500"));
+    mpn_send_chat("/nosuchcmd");
+    WAIT(chat_has("Неизвестная команда"), 2000);
+    CHECK(chat_has("Неизвестная команда"));
+    mpn_send_chat("hello all");
+    WAIT(chat_has("Tester[0]: hello all"), 2000);
+    CHECK(chat_has("Tester[0]: hello all"));
+    printf("  commands + chat: OK\n");
+
+    /* ---- house: no money, then admin money, then buy ---- */
+    last_dialog = -1;
+    marker(101, 1);
+    WAIT(last_dialog == 20, 2000);
+    CHECK(last_dialog == 20);
+    answer(20, 1, -1, "");
+    WAIT(chat_has("Недостаточно денег"), 2000);
+    CHECK(chat_has("Недостаточно денег"));
+    marker(101, 0);
+    fprintf(console, "makeadmin Tester 3\n");
+    fflush(console);
+    sleep_ms(300);
+    mpn_send_chat("/givemoney 0 100000");
+    WAIT(money == 100500, 2000);
+    CHECK(money == 100500);
+    last_dialog = -1;
+    marker(101, 1);
+    WAIT(last_dialog == 20, 2000);
+    answer(20, 1, -1, "");
+    WAIT(money == 85500, 2000);
+    CHECK(money == 85500 && marker_color[101] == 2);
+    last_dialog = -1;
+    marker(101, 0);
+    marker(101, 1);
+    WAIT(last_dialog == 21, 2000);
+    CHECK(last_dialog == 21);                    /* owner menu */
+    printf("  house purchase: OK\n");
+
+    /* ---- business shop ---- */
+    last_dialog = -1;
+    marker(202, 1);                              /* Toni's restaurant, no owner */
+    WAIT(last_dialog == 30, 2000);
+    answer(30, 1, 0, "");                        /* shop */
+    WAIT(last_dialog == 32, 2000);
+    answer(32, 1, 0, "");                        /* lunch $40 */
+    WAIT(money == 85460, 2000);
+    CHECK(money == 85460);
+    marker(202, 0);
+    printf("  business shop: OK\n");
+
+    /* ---- courier job ---- */
+    last_dialog = -1;
+    marker(50, 1);
+    WAIT(last_dialog == 50, 2000);
+    answer(50, 1, 0, "");
+    WAIT(markers[400], 2000);
+    CHECK(markers[400]);
+    int32_t before = money;
+    marker(400, 1);
+    WAIT(money > before, 2000);
+    CHECK(money > before);
+    printf("  courier delivery: OK (+%d)\n", money - before);
+    marker(50, 0);
+
+    /* ---- gang ---- */
+    last_dialog = -1;
+    marker(302, 1);                              /* Triads */
+    WAIT(last_dialog == 40, 2000);
+    answer(40, 1, -1, "");
+    WAIT(chat_has("вступил в Триады"), 2000);
+    CHECK(chat_has("вступил в Триады"));
+    mpn_send_chat("/f test");
+    WAIT(chat_has("[Триады] Новичок Tester: test"), 2000);
+    CHECK(chat_has("[Триады] Новичок Tester: test"));
+    printf("  gang: OK\n");
+
+    /* ---- PayDay: +100 gang salary -50 house tax ---- */
+    before = money;
+    fprintf(console, "payday\n");
+    fflush(console);
+    WAIT(money == before + 50, 2000);
+    CHECK(money == before + 50);
+    printf("  payday: OK\n");
+
+    /* ---- reconnect: login with a wrong, then the right password ---- */
+    int32_t saved = money;
+    mpn_disconnect();
+    pump(500);
+    money = -1;
+    last_dialog = -1;
+    mpn_configure("127.0.0.1", port, "Tester", 0);
+    WAIT(last_dialog == 1, 3000);
+    CHECK(last_dialog == 1);
+    answer(1, 1, -1, "wrong");
+    last_dialog = -1;
+    WAIT(last_dialog == 1, 2000);
+    CHECK(chat_has("Неверный пароль"));
+    answer(1, 1, -1, "secret1");
+    WAIT(money == saved, 2000);
+    CHECK(money == saved);
+    printf("  login + persistence: OK\n");
+
+    fprintf(console, "save\n");
+    fflush(console);
+    sleep_ms(300);
+    {
+        char path[600];
+        snprintf(path, sizeof path, "%s/data/accounts.lua", argv[2]);
+        FILE *f = fopen(path, "r");
+        CHECK(f);
+        char buf[4096] = {0};
+        size_t rn = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[rn] = 0;
+        CHECK(strstr(buf, "Tester") && !strstr(buf, "secret1"));    /* password is hashed */
+    }
+    printf("  saved data: OK\n");
+
+out:
+    fprintf(console, "/quit\n");
+    fflush(console);
+    int st;
+    for (int i = 0; i < 50 && waitpid(srv, &st, WNOHANG) == 0; i++)
+        sleep_ms(100);
+    kill(srv, SIGKILL);
+    waitpid(srv, NULL, 0);
+    printf(fail ? "test_rp: FAIL\n" : "test_rp: PASS\n");
+    return fail;
+}

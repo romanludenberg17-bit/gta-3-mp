@@ -132,7 +132,18 @@ typedef struct {
     float   *CRestart_PoliceRestartPoints;
     uint8_t *CWorld_Players;                   /* CPlayerInfo[4], stride 0x178 */
     uint8_t *CWorld_PlayerInFocus;
+
+    /* ---- server RPCs (rpc_client.c) ---- */
+    int    (*CRadar_SetCoordBlip)(int type, float x, float y, float z, uint32_t color, int display);
+    void   (*CRadar_ClearBlip)(int handle);
+    void   (*CRadar_SetBlipSprite)(int handle, int sprite);
+    void   (*CRestart_OverrideNextRestart)(const float *pos, float heading);
 } game_fns;
+
+#define OFF_PI_MONEY        0xd0   /* CPlayerInfo::Process: str w9,[x19,#0xd0] */
+#define OFF_PI_MONEY_SHOWN  0xd4   /* CHud::Draw prints [+0xd4] with "$%08d" */
+#define BLIP_COORD          4      /* eBlipType */
+#define BLIP_DISPLAY_BOTH   3      /* radar blip + 3D marker */
 
 #define PLAYERINFO_STRIDE   0x178  /* FindPlayerPed: mov w9,#0x178 */
 #define OFF_PAD_DISABLE_CTL 0xdf   /* CPlayerInfo::MakePlayerSafe: ldrb w8,[x0,#0xdf] on CPad::GetPad(0) */

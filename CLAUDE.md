@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.1.7** (on-foot sync + chat; Windows server package; crash reporter).
+UDP server. Current version **0.2.0** (on-foot sync, RP game mode in Lua, server dialogs/markers/money).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -13,7 +13,7 @@ UDP server. Current version **0.1.7** (on-foot sync + chat; Windows server packa
 ```bash
 python3 build.py path/to/GTA-III-v1.9.apk   # output/GTA3MP-v<ver>.apk, gta3mp-server,
                                            # GTA3MP-Server-Windows-v<ver>.zip (needs mingw-w64)
-python3 tests/run_tests.py                 # test_net, test_bot, test_client (ASan/UBSan), test_upnp
+python3 tests/run_tests.py                 # test_net, test_bot, test_client, test_upnp, test_rp
 ```
 Tools: Java 17+, openssl, gcc, Android NDK r27c (`/opt/ndk/android-ndk-r27c`, `$ANDROID_NDK_HOME`,
 or `tools/fetch_tools.py --ndk`). `tools/fetch_tools.py` fetches smali/baksmali/d8/apksig and the
@@ -61,6 +61,19 @@ AOSP testkey into `tools/cache/` (git-ignored).
    camera/fade/HUD/controls (`CPlayerInfo::MakePlayerSafe(false)` + CPad+0xdf = 0) and registers
    the restart points; from then on `hook_CTheScripts_Process` skips all story scripts for that
    ped. Story mode (0) leaves the game untouched.
+
+12. **Protocol v2**: everything except SYNC/roster goes through the reliable ordered channel
+   (`shared/reliable.h`, cumulative acks, `RPC_C_*`/`RPC_S_*` ids in protocol.h). JOIN carries a
+   random session id: a new id from a known address = fresh session (old one dropped), so the
+   seq counters never desync. Chat is `RPC_C_CHAT`/`RPC_S_CHAT` (u32 RRGGBBAA colour).
+13. **Server scripting**: `server/script.c` embeds Lua 5.4 (`server/lua/`, vendored, MIT) with
+   SA-MP-like natives/callbacks; game modes live in `server/gamemodes/<name>/` with data in
+   `data/*.lua` (never packaged). Global markers 0..399 are kept by the core and sent on join;
+   per-player markers are 400..511.
+14. **Client RPCs**: `client/native/rpc_client.c` records RPCs on the ticking thread and applies
+   them on the game thread (money = CPlayerInfo+0xd0/+0xd4 every frame, radar blips via
+   `CRadar::SetCoordBlip` for the 20 nearest markers, z <= -99 = find ground when near).
+   Dialogs, game text and chat are drawn by Java (Cyrillic): `nativePollUi`, `nativeChatLines`.
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

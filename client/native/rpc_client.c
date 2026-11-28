@@ -1,0 +1,387 @@
+/* Server RPCs on the client. See rpc_client.h. */
+#include "rpc_client.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../../shared/mpnet.h"
+#include "../../shared/reliable.h"
+#include "game.h"
+
+#define MAX_MARKERS     512
+#define MAX_BLIPS       20      /* the game has 32 blip slots in total */
+#define BLIP_RANGE      450.f
+#define UI_QUEUE        8
+#define UI_LEN          1400
+
+typedef struct {
+    int     used;
+    float   x, y, z, radius;
+    uint8_t color, sprite, flags;
+    int     ground_known;       /* z was given or found */
+    int     blip;               /* radar handle or -1 */
+    int     inside;
+} marker_t;
+
+static marker_t g_m[MAX_MARKERS];
+static int      g_blips_dirty;
+
+static int      g_money_set;
+static int32_t  g_money;
+static int      g_pos_pending;
+static float    g_pos[4];
+static int      g_health_pending;
+static float    g_health[2];
+static int      g_wanted_pending;
+static int      g_wanted;
+static int      g_spawn_set;
+static float    g_spawn[4];
+static int      g_dead;              /* local player is dead: DEATH sent */
+static void    *g_spawn_ped;         /* ped we reported RPC_C_SPAWN for */
+
+static int      g_init;
+
+static char     g_ui[UI_QUEUE][UI_LEN];
+static int      g_ui_head, g_ui_n;
+
+static void ui_push(const char *s)
+{
+    if (g_ui_n == UI_QUEUE) {                    /* drop the oldest */
+        g_ui_head = (g_ui_head + 1) % UI_QUEUE;
+        g_ui_n--;
+    }
+    snprintf(g_ui[(g_ui_head + g_ui_n) % UI_QUEUE], UI_LEN, "%s", s);
+    g_ui_n++;
+}
+
+int rpcc_poll_ui(char *out, size_t cap)
+{
+    if (!g_ui_n)
+        return 0;
+    snprintf(out, cap, "%s", g_ui[g_ui_head]);
+    g_ui_head = (g_ui_head + 1) % UI_QUEUE;
+    g_ui_n--;
+    return 1;
+}
+
+void rpcc_dialog_response(int id, int button, int item, const char *text)
+{
+    rpc_w w;
+    rpc_begin(&w, RPC_C_DIALOG);
+    rpc_u16(&w, (uint16_t)id);
+    rpc_u8(&w, (uint8_t)button);
+    rpc_i16(&w, (int16_t)item);
+    rpc_str(&w, text ? text : "");
+    mpn_send_rpc(w.buf, w.n);
+}
+
+static void send_simple(uint8_t rpc)
+{
+    mpn_send_rpc(&rpc, 1);
+}
+
+static void send_marker(uint8_t rpc, int id)
+{
+    rpc_w w;
+    rpc_begin(&w, rpc);
+    rpc_u16(&w, (uint16_t)id);
+    mpn_send_rpc(w.buf, w.n);
+}
+
+/* ---- network thread: record -------------------------------------------- */
+static void field(char *dst, size_t cap, size_t *n, const char *s)
+{
+    /* '\x1f' separates fields: replace it inside server text */
+    if (*n && *n + 1 < cap)
+        dst[(*n)++] = '\x1f';
+    for (; *s && *n + 1 < cap; s++)
+        dst[(*n)++] = *s == '\x1f' ? ' ' : *s;
+    dst[*n] = 0;
+}
+
+static void init_once(void)
+{
+    if (g_init)
+        return;
+    g_init = 1;
+    for (int i = 0; i < MAX_MARKERS; i++)
+        g_m[i].blip = -1;
+}
+
+void rpcc_on_rpc(const uint8_t *d, size_t len)
+{
+    init_once();
+    rpc_r r;
+    rpc_rinit(&r, d, len);
+    switch (d[0]) {
+    case RPC_S_DIALOG: {
+        char ev[UI_LEN], num[16];
+        size_t n = 0;
+        ev[0] = 0;
+        int id = rpc_ru16(&r), style = rpc_ru8(&r);
+        field(ev, sizeof ev, &n, "D");
+        snprintf(num, sizeof num, "%d", id);
+        field(ev, sizeof ev, &n, num);
+        snprintf(num, sizeof num, "%d", style);
+        field(ev, sizeof ev, &n, num);
+        for (int i = 0; i < 4; i++)
+            field(ev, sizeof ev, &n, rpc_rstr(&r));
+        if (!r.err)
+            ui_push(ev);
+        break;
+    }
+    case RPC_S_GAMETEXT: {
+        char ev[UI_LEN], num[16];
+        size_t n = 0;
+        ev[0] = 0;
+        int ms = rpc_ru16(&r), style = rpc_ru8(&r);
+        field(ev, sizeof ev, &n, "T");
+        snprintf(num, sizeof num, "%d", ms);
+        field(ev, sizeof ev, &n, num);
+        snprintf(num, sizeof num, "%d", style);
+        field(ev, sizeof ev, &n, num);
+        field(ev, sizeof ev, &n, rpc_rstr(&r));
+        if (!r.err)
+            ui_push(ev);
+        break;
+    }
+    case RPC_S_MONEY:
+        g_money = rpc_ri32(&r);
+        g_money_set = !r.err;
+        break;
+    case RPC_S_POS:
+        for (int i = 0; i < 4; i++)
+            g_pos[i] = rpc_rf32(&r);
+        g_pos_pending = !r.err;
+        break;
+    case RPC_S_HEALTH:
+        g_health[0] = rpc_rf32(&r);
+        g_health[1] = rpc_rf32(&r);
+        g_health_pending = !r.err;
+        break;
+    case RPC_S_WANTED:
+        g_wanted = rpc_ru8(&r);
+        g_wanted_pending = !r.err;
+        break;
+    case RPC_S_SPAWNPOINT:
+        for (int i = 0; i < 4; i++)
+            g_spawn[i] = rpc_rf32(&r);
+        g_spawn_set = !r.err;
+        break;
+    case RPC_S_MARKER: {
+        int id = rpc_ru16(&r);
+        marker_t m;
+        memset(&m, 0, sizeof m);
+        m.x = rpc_rf32(&r);
+        m.y = rpc_rf32(&r);
+        m.z = rpc_rf32(&r);
+        m.radius = rpc_rf32(&r);
+        m.color = rpc_ru8(&r);
+        m.sprite = rpc_ru8(&r);
+        m.flags = rpc_ru8(&r);
+        if (r.err || id >= MAX_MARKERS)
+            break;
+        marker_t *o = &g_m[id];
+        int old_blip = o->blip;           /* -1, a live handle, or one waiting to be cleared */
+        m.used = 1;
+        m.ground_known = m.z > -99.f;
+        m.inside = o->used ? o->inside : 0;
+        m.blip = old_blip;
+        if (old_blip != -1 && (!o->used || o->x != m.x || o->y != m.y || o->color != m.color ||
+                               o->sprite != m.sprite))
+            m.blip = old_blip | 0x40000000;   /* stale: the game thread clears and re-creates it */
+        *o = m;
+        g_blips_dirty = 1;
+        break;
+    }
+    case RPC_S_MARKER_DEL: {
+        int id = rpc_ru16(&r);
+        if (r.err)
+            break;
+        for (int i = 0; i < MAX_MARKERS; i++) {
+            if ((id == 0xFFFF || id == i) && g_m[i].used) {
+                g_m[i].used = 0;              /* blip cleared on the game thread */
+                g_blips_dirty = 1;
+            }
+        }
+        break;
+    }
+    }
+}
+
+void rpcc_on_session(int started)
+{
+    (void)started;
+    /* a new or ended session: forget everything the server told us */
+    for (int i = 0; i < MAX_MARKERS; i++)
+        g_m[i].used = 0;
+    g_blips_dirty = 1;
+    g_money_set = g_pos_pending = g_health_pending = g_wanted_pending = g_spawn_set = 0;
+    g_dead = 0;
+    g_spawn_ped = NULL;
+    g_ui_n = 0;
+}
+
+void rpcc_world_reset(void)
+{
+    g_init = 1;
+    for (int i = 0; i < MAX_MARKERS; i++) {
+        g_m[i].blip = -1;
+        g_m[i].inside = 0;
+    }
+    g_blips_dirty = 1;
+}
+
+/* ---- game thread: apply ------------------------------------------------- */
+static void clear_blip(marker_t *m)
+{
+    if (m->blip != -1)
+        G.CRadar_ClearBlip(m->blip & ~0x40000000);
+    m->blip = -1;
+}
+
+static void update_blips(const float *me)
+{
+    /* nearest MAX_BLIPS markers within range get a blip, the others none */
+    int order[MAX_BLIPS], count = 0;
+    float best[MAX_BLIPS];
+    for (int i = 0; i < MAX_MARKERS; i++) {
+        marker_t *m = &g_m[i];
+        if (!m->used) {
+            if (m->blip != -1)
+                clear_blip(m);
+            continue;
+        }
+        if (m->blip & 0x40000000)
+            clear_blip(m);
+        if (m->flags & MARKER_FLAG_NO_BLIP && m->flags & MARKER_FLAG_NO_3D)
+            continue;
+        float dx = m->x - me[0], dy = m->y - me[1], d = sqrtf(dx * dx + dy * dy);
+        if (d > BLIP_RANGE)
+            continue;
+        if (count < MAX_BLIPS) {
+            order[count] = i;
+            best[count++] = d;
+        } else {
+            int worst = 0;
+            for (int k = 1; k < MAX_BLIPS; k++)
+                if (best[k] > best[worst])
+                    worst = k;
+            if (d < best[worst]) {
+                order[worst] = i;
+                best[worst] = d;
+            }
+        }
+    }
+    char want[MAX_MARKERS];
+    memset(want, 0, sizeof want);
+    for (int k = 0; k < count; k++)
+        want[order[k]] = 1;
+    for (int i = 0; i < MAX_MARKERS; i++) {
+        marker_t *m = &g_m[i];
+        if (!m->used)
+            continue;
+        if (!want[i] && m->blip != -1)
+            clear_blip(m);
+        if (want[i] && m->blip == -1) {
+            int disp = m->flags & MARKER_FLAG_NO_3D ? 2 : m->flags & MARKER_FLAG_NO_BLIP ? 1
+                                                                                       : BLIP_DISPLAY_BOTH;
+            m->blip = G.CRadar_SetCoordBlip(BLIP_COORD, m->x, m->y, m->ground_known ? m->z : 20.f,
+                                            m->color, disp);
+            if (m->sprite && m->blip != -1)
+                G.CRadar_SetBlipSprite(m->blip, m->sprite);
+        }
+    }
+}
+
+static void check_markers(const float *me)
+{
+    for (int i = 0; i < MAX_MARKERS; i++) {
+        marker_t *m = &g_m[i];
+        if (!m->used)
+            continue;
+        float dx = m->x - me[0], dy = m->y - me[1];
+        float d2 = dx * dx + dy * dy;
+        if (!m->ground_known && d2 < 80.f * 80.f) {
+            /* collision is loaded near the player: find the ground once */
+            float z = G.CWorld_FindGroundZForCoord(m->x, m->y);
+            if (z > -50.f && z < 300.f && fabsf(z) > 0.01f) {
+                m->z = z;
+                m->ground_known = 1;
+                if (m->blip != -1)
+                    m->blip |= 0x40000000;   /* re-create at the right height */
+            }
+        }
+        float r = m->radius > 0.5f ? m->radius : 1.5f;
+        int in = d2 < r * r && (!m->ground_known || fabsf(m->z - me[2]) < 3.0f);
+        if (in != m->inside) {
+            m->inside = in;
+            send_marker(in ? RPC_C_MARKER_IN : RPC_C_MARKER_OUT, i);
+        }
+    }
+}
+
+void rpcc_frame(void *ped, uint64_t now)
+{
+    static uint64_t next_blips;
+    init_once();
+    if (!ped)
+        return;
+    float me[3];
+    ent_get_pos(ped, me);
+
+    /* death / spawn notifications */
+    int ps = FLD(ped, OFF_PED_STATE, int);
+    int dead = ps == PED_STATE_DIE || ps == PED_STATE_DEAD;
+    if (dead && !g_dead) {
+        g_dead = 1;
+        send_simple(RPC_C_DEATH);
+        if (g_spawn_set)
+            G.CRestart_OverrideNextRestart(g_spawn, g_spawn[3]);
+    } else if (!dead && (g_dead || g_spawn_ped != ped)) {
+        g_dead = 0;
+        g_spawn_ped = ped;
+        send_simple(RPC_C_SPAWN);
+    }
+    if (dead)
+        return;
+
+    if (g_money_set) {
+        uint8_t *pi = G.CWorld_Players + *G.CWorld_PlayerInFocus * PLAYERINFO_STRIDE;
+        FLD(pi, OFF_PI_MONEY, int32_t) = g_money;      /* the server owns the money */
+        FLD(pi, OFF_PI_MONEY_SHOWN, int32_t) = g_money;
+    }
+    if (g_pos_pending) {
+        g_pos_pending = 0;
+        float p[3] = {g_pos[0], g_pos[1], g_pos[2]};
+        G.CStreaming_LoadScene(p);
+        if (p[2] <= -99.f) {
+            float z = G.CWorld_FindGroundZForCoord(p[0], p[1]);
+            p[2] = (z > -50.f && z < 300.f) ? z + 1.0f : 20.f;
+        }
+        if (!FLD(ped, OFF_PED_INVEHICLE, uint8_t)) {
+            G.CPed_Teleport(ped, p[0], p[1], p[2]);
+            float rad = g_pos[3] * 3.14159265f / 180.f;
+            FLD(ped, OFF_PED_ROT_CUR, float) = rad;
+            FLD(ped, OFF_PED_ROT_DEST, float) = rad;
+            G.CPlaceable_SetHeading(ped, rad);
+        }
+    }
+    if (g_health_pending) {
+        g_health_pending = 0;
+        FLD(ped, OFF_PED_HEALTH, float) = g_health[0];
+        if (g_health[1] >= 0)
+            FLD(ped, OFF_PED_ARMOUR, float) = g_health[1];
+    }
+    if (g_wanted_pending) {
+        g_wanted_pending = 0;
+        G.CPlayerPed_SetWantedLevel(ped, g_wanted);
+    }
+    check_markers(me);
+    if (g_blips_dirty || now >= next_blips) {
+        g_blips_dirty = 0;
+        next_blips = now + 1000;
+        update_blips(me);
+    }
+}

@@ -1,0 +1,30 @@
+/*
+ * Server RPCs on the client: money, position, health, wanted level, markers
+ * (radar blips + enter/leave detection), spawn point, dialogs and game text
+ * (shown by the Java side), death/spawn notifications.
+ *
+ * rpcc_on_rpc() runs on whichever thread ticks the network (game thread or the
+ * keep-alive thread) and only records requests; rpcc_frame() applies them on
+ * the game thread. Both run under g_tick_mu.
+ */
+#ifndef GTA3MP_RPC_CLIENT_H
+#define GTA3MP_RPC_CLIENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+void rpcc_on_rpc(const uint8_t *data, size_t len);
+void rpcc_on_session(int started);
+/* game thread, every frame while online; `ped` may be NULL */
+void rpcc_frame(void *ped, uint64_t now);
+/* world reloaded (new player ped): radar blips are gone */
+void rpcc_world_reset(void);
+
+/* UI events for Java, '\x1f'-separated:
+ *   "D" id style title text button1 button2   (dialog)
+ *   "T" ms style text                          (game text)
+ * Returns 0 if there is none. */
+int  rpcc_poll_ui(char *out, size_t cap);
+void rpcc_dialog_response(int id, int button, int item, const char *text);
+
+#endif

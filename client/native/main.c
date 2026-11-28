@@ -27,6 +27,7 @@
 
 #include "crash.h"
 #include "game.h"
+#include "rpc_client.h"
 #include "../../shared/mpnet.h"
 
 #ifndef GTA3MP_JUMP_SLOT
@@ -164,6 +165,10 @@ static int game_resolve(void)
     RESOLVE(CRestart_PoliceRestartPoints, "_ZN8CRestart19PoliceRestartPointsE");
     RESOLVE(CWorld_Players, "_ZN6CWorld7PlayersE");
     RESOLVE(CWorld_PlayerInFocus, "_ZN6CWorld13PlayerInFocusE");
+    RESOLVE(CRadar_SetCoordBlip, "_ZN6CRadar12SetCoordBlipE9eBlipType7CVectorj12eBlipDisplay");
+    RESOLVE(CRadar_ClearBlip, "_ZN6CRadar9ClearBlipEi");
+    RESOLVE(CRadar_SetBlipSprite, "_ZN6CRadar13SetBlipSpriteEii");
+    RESOLVE(CRestart_OverrideNextRestart, "_ZN8CRestart19OverrideNextRestartERK7CVectorf");
     RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
     g_ped_pool = dlsym(g_r1, "_ZN6CPools11ms_pPedPoolE");
     if (!g_ped_pool) {
@@ -509,6 +514,9 @@ static void freeroam_frame(void)
     if (ped && ped != g_freeroam_ped) {
         g_freeroam_ped = ped;
         freeroam_takeover(ped);
+        pthread_mutex_lock(&g_tick_mu);
+        rpcc_world_reset();          /* the world was (re)loaded: radar blips are gone */
+        pthread_mutex_unlock(&g_tick_mu);
     }
 }
 
@@ -541,6 +549,10 @@ static void mp_frame(void)
     mpn_tick(now, have_local ? &st : NULL);
 
     int connected = mpn_status() == MPN_CONNECTED;
+    if (connected) {
+        STAGE("mp_frame:rpc");
+        rpcc_frame(G.FindPlayerPed(), now);
+    }
     for (int id = 0; id < GTA3MP_MAX_PLAYERS; id++) {
         remote_ped *r = &g_rp[id];
         const mpn_remote_t *m = &mpn_remote[id];
@@ -686,21 +698,6 @@ static void draw_overlay(void)
                      : "Server packets arrive but no welcome (sent %u, received %u): update the server",
                  mpn_tx_count, mpn_rx_count);
         draw_text(W * 0.01f, H * 0.005f + H / 448.f * g_text_scale * 11.f, line);
-    }
-
-    /* chat: newest at the bottom, fades after 30 s */
-    font_begin(1.0f, rgba(255, 255, 255, 255));
-    float lh = H / 448.f * g_text_scale * 14.f;
-    float y = H * 0.30f;
-    int shown = 0;
-    for (int k = mpn_chat_count; k >= 1; k--) {
-        const mpn_chat_line *l = &mpn_chat[(mpn_chat_head - k + MPN_CHAT_LINES) % MPN_CHAT_LINES];
-        if (now - l->t > 30000)
-            continue;
-        font_color(l->from == GTA3MP_SERVER_ID ? rgba(255, 220, 120, 255)
-                                              : rgba(255, 255, 255, 255));
-        draw_text(W * 0.01f, y + lh * shown, l->text);
-        shown++;
     }
 
     /* nametags */
@@ -878,6 +875,49 @@ static void default_files_dir(char *out, size_t cap)
     snprintf(out, cap, "/storage/emulated/0/Android/data/%s/files", pkg);
 }
 
+/* next UI event for Java (dialog / game text), or null */
+JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativePollUi(JNIEnv *env, jclass cls)
+{
+    (void)cls;
+    static char ev[1400];
+    pthread_mutex_lock(&g_tick_mu);
+    int have = rpcc_poll_ui(ev, sizeof ev);
+    pthread_mutex_unlock(&g_tick_mu);
+    return have ? (*env)->NewStringUTF(env, ev) : NULL;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeDialogResponse(JNIEnv *env, jclass cls, jint id,
+                                                               jint button, jint item, jstring text)
+{
+    (void)cls;
+    char t[GTA3MP_CHAT_LEN];
+    jstr(env, text, t, sizeof t);
+    rpcc_dialog_response(id, button, item, t);
+}
+
+/* recent chat lines for the Java overlay: "RRGGBBAA\x1ftext" joined by '\n', oldest first */
+JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativeChatLines(JNIEnv *env, jclass cls)
+{
+    (void)cls;
+    static char out[MPN_CHAT_LINES * (sizeof(mpn_chat[0].text) + 12)];
+    size_t n = 0;
+    uint64_t now = now_ms();
+    out[0] = 0;
+    pthread_mutex_lock(&g_tick_mu);
+    for (int k = mpn_chat_count; k >= 1; k--) {
+        const mpn_chat_line *l = &mpn_chat[(mpn_chat_head - k + MPN_CHAT_LINES) % MPN_CHAT_LINES];
+        if (now - l->t > 60000)
+            continue;
+        int w = snprintf(out + n, sizeof out - n, "%s%08X\x1f%s", n ? "\n" : "",
+                         (unsigned)l->color, l->text);
+        if (w < 0 || (size_t)w >= sizeof out - n)
+            break;
+        n += (size_t)w;
+    }
+    pthread_mutex_unlock(&g_tick_mu);
+    return (*env)->NewStringUTF(env, out);
+}
+
 JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeGameRunning(JNIEnv *env, jclass cls)
 {
     (void)env;
@@ -904,6 +944,8 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
     g_logf = fopen(path, "w");
     g_logf2 = fopen("/storage/emulated/0/Download/gta3mp.log", "w");
     mpn_log = mp_log;
+    mpn_rpc_cb = rpcc_on_rpc;
+    mpn_session_cb = rpcc_on_session;
     mp_log("GTA3MP %s loading (dir %s)", GTA3MP_VERSION, dir);
     snprintf(path, sizeof path, "%s/gta3mp_safemode", dir);
     char crashed[320];

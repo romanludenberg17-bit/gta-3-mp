@@ -4,3 +4,5 @@ tools/cache/
 *.apk
 *.so
 __pycache__/
+server/gamemodes/rp/data/*.lua
+server/gamemodes/rp/data/*.tmp

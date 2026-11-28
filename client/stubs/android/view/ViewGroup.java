@@ -7,6 +7,7 @@ public abstract class ViewGroup extends View {
         public LayoutParams(int w, int h) { throw new RuntimeException(); }
     }
     public static class MarginLayoutParams extends LayoutParams {
+        public int leftMargin, topMargin, rightMargin, bottomMargin;
         public MarginLayoutParams(int w, int h) { super(w, h); }
     }
 }

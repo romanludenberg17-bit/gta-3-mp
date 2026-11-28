@@ -9,8 +9,9 @@
  *     only the newest one (by seq) is applied.
  *   - The server broadcasts a full ROSTER (id + nick + model) every second,
  *     so joins/leaves self-heal even if JOIN/LEAVE notifications are lost.
- *   - CHAT is reliable: the sender repeats the packet until it receives
- *     a CHAT_ACK with the same msg_id; receivers drop duplicates.
+ *   - Everything else (chat, commands, dialogs, money, markers...) is an RPC
+ *     on a reliable, ordered channel (shared/reliable.h): PKT_*_REL carries
+ *     (seq, rpc id, payload), PKT_*_REL_ACK acknowledges cumulatively.
  */
 #ifndef GTA3MP_PROTOCOL_H
 #define GTA3MP_PROTOCOL_H
@@ -18,7 +19,7 @@
 #include <stdint.h>
 
 #define GTA3MP_PROTO_MAGIC    0x4D33u      /* "3M" */
-#define GTA3MP_PROTO_VERSION  1
+#define GTA3MP_PROTO_VERSION  2
 #define GTA3MP_DEFAULT_PORT   7777
 #define GTA3MP_MAX_PLAYERS    32
 #define GTA3MP_NICK_LEN       24           /* including NUL */
@@ -33,19 +34,53 @@ enum {
     /* client -> server */
     PKT_C_JOIN      = 1,
     PKT_C_SYNC      = 2,
-    PKT_C_CHAT      = 3,
     PKT_C_LEAVE     = 4,
-    PKT_C_CHAT_ACK  = 5,
+    PKT_C_PING      = 8,     /* keep-alive while there is no ped */
+    PKT_C_REL       = 20,
+    PKT_C_REL_ACK   = 21,
 
     /* server -> client */
     PKT_S_WELCOME   = 10,
     PKT_S_DENY      = 11,
     PKT_S_ROSTER    = 12,
     PKT_S_SYNC      = 13,
-    PKT_S_CHAT      = 14,
-    PKT_S_CHAT_ACK  = 15,
     PKT_S_KICK      = 16,
+    PKT_S_REL       = 30,
+    PKT_S_REL_ACK   = 31,
 };
+
+/* ---- RPCs on the reliable channel (first payload byte) ------------------ */
+enum {
+    /* client -> server */
+    RPC_C_CHAT        = 1,   /* text (a leading '/' makes it a command) */
+    RPC_C_DIALOG      = 2,   /* u16 dialog id, u8 button (1 = left), i16 list item, text */
+    RPC_C_MARKER_IN   = 3,   /* u16 marker id: the player entered the marker */
+    RPC_C_MARKER_OUT  = 4,   /* u16 marker id */
+    RPC_C_DEATH       = 5,   /* (empty) the player died / was arrested */
+    RPC_C_SPAWN       = 6,   /* (empty) the player (re)spawned in the world */
+
+    /* server -> client */
+    RPC_S_CHAT        = 1,   /* u8 from, u32 colour 0xRRGGBBAA, text */
+    RPC_S_DIALOG      = 2,   /* u16 id, u8 style, title\0 text\0 button1\0 button2\0 */
+    RPC_S_MONEY       = 3,   /* i32 */
+    RPC_S_POS         = 4,   /* f32 x, y, z, heading (degrees) */
+    RPC_S_HEALTH      = 5,   /* f32 health, armour */
+    RPC_S_MARKER      = 6,   /* u16 id, f32 x, y, z, radius, u8 colour, u8 sprite, u8 flags */
+    RPC_S_MARKER_DEL  = 7,   /* u16 id (0xFFFF = all) */
+    RPC_S_GAMETEXT    = 8,   /* u16 ms, u8 style (0 big, 1 subtitle), text */
+    RPC_S_SPAWNPOINT  = 9,   /* f32 x, y, z, heading */
+    RPC_S_WANTED      = 10,  /* u8 level */
+};
+
+/* dialog styles (SA-MP compatible numbering) */
+enum { DIALOG_MSGBOX = 0, DIALOG_INPUT = 1, DIALOG_LIST = 2, DIALOG_PASSWORD = 3 };
+
+/* marker colours = GTA III radar trace colours, sprites = eRadarSprite */
+enum { MARKER_RED = 0, MARKER_GREEN = 1, MARKER_BLUE = 2, MARKER_WHITE = 3, MARKER_YELLOW = 4 };
+#define MARKER_FLAG_NO_3D   0x01   /* radar blip only */
+#define MARKER_FLAG_NO_BLIP 0x02   /* 3D marker only */
+
+#define GTA3MP_REL_PAYLOAD  1000   /* max RPC size incl. the id byte */
 
 enum {
     DENY_VERSION    = 1,
@@ -97,6 +132,7 @@ typedef struct {
     uint16_t version;
     uint16_t model;
     char     nick[GTA3MP_NICK_LEN];
+    uint32_t session;    /* random per (re)connect: a new value = new session */
 } pkt_c_join;
 
 typedef struct {
@@ -104,17 +140,6 @@ typedef struct {
     uint32_t seq;
     mp_state st;
 } pkt_c_sync;
-
-typedef struct {
-    mp_hdr   h;
-    uint32_t msg_id;
-    char     text[GTA3MP_CHAT_LEN];
-} pkt_c_chat;
-
-typedef struct {
-    mp_hdr   h;
-    uint32_t msg_id;
-} pkt_chat_ack;             /* used for both PKT_C_CHAT_ACK and PKT_S_CHAT_ACK */
 
 typedef struct {
     mp_hdr   h;
@@ -153,10 +178,15 @@ typedef struct {
 
 typedef struct {
     mp_hdr   h;
-    uint32_t msg_id;     /* per-receiver sequence, acked with PKT_C_CHAT_ACK */
-    uint8_t  from;       /* player id or GTA3MP_SERVER_ID */
-    char     text[GTA3MP_CHAT_LEN];
-} pkt_s_chat;
+    uint32_t seq;
+    uint16_t len;
+    uint8_t  data[GTA3MP_REL_PAYLOAD];    /* only `len` bytes are sent */
+} pkt_rel;
+
+typedef struct {
+    mp_hdr   h;
+    uint32_t ack;        /* every seq <= ack has been delivered */
+} pkt_rel_ack;
 
 typedef struct {
     mp_hdr   h;
@@ -168,11 +198,11 @@ typedef struct {
 /* Compile-time layout checks (C11). */
 _Static_assert(sizeof(mp_hdr) == 3, "mp_hdr");
 _Static_assert(sizeof(mp_state) == 40, "mp_state");
-_Static_assert(sizeof(pkt_c_join) == 3 + 4 + GTA3MP_NICK_LEN, "pkt_c_join");
+_Static_assert(sizeof(pkt_c_join) == 3 + 4 + GTA3MP_NICK_LEN + 4, "pkt_c_join");
 _Static_assert(sizeof(mp_roster_entry) == 3 + GTA3MP_NICK_LEN, "roster entry");
 
 #define ROSTER_PKT_SIZE(n) (sizeof(mp_hdr) + 1 + (n) * sizeof(mp_roster_entry))
-#define CHAT_PKT_SIZE(len) (sizeof(pkt_s_chat) - GTA3MP_CHAT_LEN + (len) + 1)
+#define REL_PKT_SIZE(len)  (sizeof(mp_hdr) + 4 + 2 + (len))
 
 static inline void mp_hdr_init(mp_hdr *h, uint8_t type)
 {

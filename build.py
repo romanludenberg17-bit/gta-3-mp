@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.1.7'
+VERSION_NAME = '0.2.0'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
@@ -97,6 +97,7 @@ def build_native(ndk, extra=()):
         '-Wl,-z,max-page-size=16384', '-Wl,--gc-sections', '-Wl,-z,relro,-z,now',
         '-o', out,
         os.path.join(ROOT, 'client/native/main.c'), os.path.join(ROOT, 'client/native/crash.c'),
+        os.path.join(ROOT, 'client/native/rpc_client.c'),
         os.path.join(ROOT, 'shared/mpnet.c'),
         '-llog', '-ldl', '-lm')
     run(os.path.join(ndk, 'toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'), '--strip-unneeded', out)
@@ -123,21 +124,46 @@ def build_java():
     return os.path.join(dex, 'classes.dex')
 
 
+def lua_objects(cc, tag, extra=()):
+    """compile the vendored Lua 5.4 (warnings off: third-party code)"""
+    out = os.path.join(BUILD, 'lua-' + tag)
+    os.makedirs(out, exist_ok=True)
+    objs = []
+    for f in sorted(os.listdir(os.path.join(ROOT, 'server/lua'))):
+        if f.endswith('.c'):
+            obj = os.path.join(out, f[:-2] + '.o')
+            run(cc, '-O2', '-w', '-std=gnu99', *extra, '-c', os.path.join(ROOT, 'server/lua', f), '-o', obj)
+            objs.append(obj)
+    return objs
+
+
+def add_gamemode(z, prefix):
+    """gamemodes/rp (scripts + empty data dir) into a server package"""
+    gm = os.path.join(ROOT, 'server/gamemodes')
+    for root, _, files in os.walk(gm):
+        for f in sorted(files):
+            if f.endswith(('.lua.tmp',)) or (os.path.basename(root) == 'data' and f.endswith('.lua')):
+                continue                       # never ship test/player data
+            full = os.path.join(root, f)
+            z.write(full, prefix + 'gamemodes/' + os.path.relpath(full, gm).replace(os.sep, '/'))
+
+
 def build_windows_server(srv_src):
-    """output/GTA3MP-Server-Windows-v<ver>.zip: gta3mp-server.exe + .bat launchers."""
+    """output/GTA3MP-Server-Windows-v<ver>.zip: gta3mp-server.exe, .bat launchers, RP game mode."""
     mingw = shutil.which('x86_64-w64-mingw32-gcc')
     if not mingw:
         print('  (x86_64-w64-mingw32-gcc not found: skipping the Windows server)')
         return
     exe = os.path.join(BUILD, 'gta3mp-server.exe')
     run(mingw, '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-static', '-s', '-o', exe,
-        *srv_src, '-lws2_32')
+        *srv_src, *lua_objects(mingw, 'win'), '-lws2_32')
     zpath = os.path.join(OUT, f'GTA3MP-Server-Windows-v{VERSION_NAME}.zip')
     wdir = os.path.join(ROOT, 'server/windows')
     with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED) as z:
         z.write(exe, 'GTA3MP-Server/gta3mp-server.exe')
         for f in sorted(os.listdir(wdir)):
             z.write(os.path.join(wdir, f), 'GTA3MP-Server/' + f)
+        add_gamemode(z, 'GTA3MP-Server/')
     print(f'  {zpath}')
 
 
@@ -237,9 +263,18 @@ def main():
         return
 
     print('-- building server')
-    srv_src = [os.path.join(ROOT, 'server/gta3mp_server.c'), os.path.join(ROOT, 'server/upnp.c')]
-    run('cc', '-O2', '-Wall', '-Wextra', '-std=c11', '-static', '-o', os.path.join(OUT, 'gta3mp-server'),
-        *srv_src, '-lm', '-lpthread')
+    srv_src = [os.path.join(ROOT, 'server/gta3mp_server.c'), os.path.join(ROOT, 'server/upnp.c'),
+               os.path.join(ROOT, 'server/script.c')]
+    run('cc', '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-D_DEFAULT_SOURCE', '-o',
+        os.path.join(OUT, 'gta3mp-server'), *srv_src, *lua_objects('cc', 'linux', ['-DLUA_USE_POSIX']),
+        '-lm', '-lpthread')
+    with zipfile.ZipFile(os.path.join(OUT, f'GTA3MP-Server-Linux-v{VERSION_NAME}.zip'), 'w',
+                         zipfile.ZIP_DEFLATED) as z:
+        info = zipfile.ZipInfo('GTA3MP-Server/gta3mp-server')
+        info.external_attr = 0o755 << 16
+        with open(os.path.join(OUT, 'gta3mp-server'), 'rb') as f:
+            z.writestr(info, f.read(), zipfile.ZIP_DEFLATED)
+        add_gamemode(z, 'GTA3MP-Server/')
     build_windows_server(srv_src)
 
     print(f'\nOK: {out_apk} ({os.path.getsize(out_apk) // 1024} KiB)')

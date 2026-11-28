@@ -36,7 +36,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.1.7";
+    public static final String VERSION = "0.2.0";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -48,6 +48,15 @@ public final class MP {
     static native int nativeIsSafeMode();
     static native int nativeGameRunning();
     static native void nativeSetFreeroam(int spawn);
+    static native String nativePollUi();
+    static native void nativeDialogResponse(int id, int button, int item, String text);
+    static native String nativeChatLines();
+
+    static TextView chatView, gameText;
+    static Button menuButton;
+    static boolean dialogOpen;
+    static long gameTextUntil;
+    static String lastChat = "";
 
     static boolean nativeOk;
     static String nativeError;
@@ -207,6 +216,7 @@ public final class MP {
             public void run() {
                 try {
                     ensureChatButton();
+                    ensureOverlay();
                     if (!asked && nativeGameRunning() != 0) {
                         asked = true;
                         showConnectDialog();
@@ -215,6 +225,151 @@ public final class MP {
                 ui.postDelayed(this, 1000);
             }
         }, 1500);
+        ui.postDelayed(new Runnable() {
+            public void run() {
+                try { uiTick(); } catch (Throwable t) { }
+                ui.postDelayed(this, 250);
+            }
+        }, 2000);
+    }
+
+    // ---------------------------------------------------------------- overlay
+    static FrameLayout.LayoutParams lp(int gravity, int left, int top) {
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, gravity);
+        p.leftMargin = left;
+        p.topMargin = top;
+        return p;
+    }
+
+    static TextView label(float size) {
+        TextView t = new TextView(act);
+        t.setTextSize(size);
+        t.setTextColor(0xFFFFFFFF);
+        t.setShadowLayer(3f, 1.5f, 1.5f, 0xFF000000);
+        t.setClickable(false);
+        t.setFocusable(false);
+        return t;
+    }
+
+    /** chat (left, under the radar) and game text (centre); re-added if the game replaced the views */
+    static void ensureOverlay() {
+        if (chatView == null || chatView.getParent() == null) {
+            chatView = label(13);
+            chatView.setMaxLines(8);
+            act.addContentView(chatView, lp(Gravity.TOP | Gravity.LEFT, 150, 330));
+            lastChat = "";
+        }
+        if (gameText == null || gameText.getParent() == null) {
+            gameText = label(24);
+            gameText.setGravity(Gravity.CENTER);
+            gameText.setVisibility(View.GONE);
+            act.addContentView(gameText, lp(Gravity.CENTER, 0, 0));
+        }
+        if (menuButton == null || menuButton.getParent() == null) {
+            menuButton = new Button(act);
+            menuButton.setText("Меню");
+            menuButton.setTextSize(12);
+            menuButton.setBackgroundColor(0x80000000);
+            menuButton.setTextColor(0xFFFFFFFF);
+            menuButton.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { nativeChat("/menu"); }
+            });
+            act.addContentView(menuButton, lp(Gravity.TOP | Gravity.CENTER_HORIZONTAL, 260, 0));
+        }
+    }
+
+    static String esc(String s) {
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    static void uiTick() {
+        if (act == null || act.isFinishing()) return;
+        // chat lines: "RRGGBBAA\x1ftext" separated by newlines
+        String chat = nativeChatLines();
+        if (chat != null && !chat.equals(lastChat) && chatView != null) {
+            lastChat = chat;
+            StringBuilder html = new StringBuilder();
+            for (String line : chat.split("\n")) {
+                int sep = line.indexOf('\u001f');
+                if (sep != 8) continue;
+                if (html.length() > 0) html.append("<br>");
+                html.append("<font color=\"#").append(line.substring(0, 6)).append("\">")
+                    .append(esc(line.substring(9))).append("</font>");
+            }
+            chatView.setText(android.text.Html.fromHtml(html.toString()));
+        }
+        if (gameText != null && gameTextUntil != 0 && System.currentTimeMillis() > gameTextUntil) {
+            gameText.setVisibility(View.GONE);
+            gameTextUntil = 0;
+        }
+        if (dialogOpen) return;           // one server dialog at a time
+        String ev = nativePollUi();
+        if (ev == null) return;
+        String[] f = ev.split("\u001f", -1);
+        if (f[0].equals("T") && f.length >= 4) {
+            gameText.setText(f[3]);
+            gameText.setVisibility(View.VISIBLE);
+            gameTextUntil = System.currentTimeMillis() + Math.max(500, Integer.parseInt(f[1]));
+        } else if (f[0].equals("D") && f.length >= 7) {
+            showServerDialog(Integer.parseInt(f[1]), Integer.parseInt(f[2]), f[3], f[4], f[5], f[6]);
+        }
+    }
+
+    /** style: 0 message, 1 input, 2 list, 3 password (SA-MP numbering) */
+    static void showServerDialog(final int id, final int style, String title, String text,
+                                 String b1, String b2) {
+        dialogOpen = true;
+        final boolean[] answered = {false};
+        AlertDialog.Builder b = new AlertDialog.Builder(act).setTitle(title).setCancelable(false);
+        final EditText input = (style == 1 || style == 3) ? new EditText(act) : null;
+        if (style == 2) {
+            final String[] items = text.split("\n");
+            b.setItems(items, new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int which) {
+                    answered[0] = true;
+                    nativeDialogResponse(id, 1, which, items[which]);
+                }
+            });
+        } else if (input != null) {
+            LinearLayout root = new LinearLayout(act);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(40, 10, 40, 0);
+            TextView msg = new TextView(act);
+            msg.setText(text);
+            root.addView(msg);
+            input.setSingleLine();
+            input.setInputType(style == 3
+                ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+                : InputType.TYPE_CLASS_TEXT);
+            root.addView(input);
+            b.setView(root);
+        } else {
+            b.setMessage(text);
+        }
+        if (style != 2 && b1.length() > 0) {
+            b.setPositiveButton(b1, new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    answered[0] = true;
+                    nativeDialogResponse(id, 1, -1, input != null ? input.getText().toString() : "");
+                }
+            });
+        }
+        if (b2.length() > 0 || style == 2) {
+            b.setNegativeButton(b2.length() > 0 ? b2 : "Закрыть", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    answered[0] = true;
+                    nativeDialogResponse(id, 0, -1, input != null ? input.getText().toString() : "");
+                }
+            });
+        }
+        b.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            public void onDismiss(DialogInterface d) {
+                dialogOpen = false;
+                if (!answered[0]) nativeDialogResponse(id, 0, -1, "");
+            }
+        });
+        b.show();
     }
 
     static void showCrashDialog(String crash) {
@@ -368,9 +523,7 @@ public final class MP {
         chatButton.setOnLongClickListener(new View.OnLongClickListener() {
             public boolean onLongClick(View v) { showConnectDialog(); return true; }
         });
-        act.addContentView(chatButton, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        act.addContentView(chatButton, lp(Gravity.TOP | Gravity.CENTER_HORIZONTAL, -260, 0));
     }
 
     static void showChatDialog() {

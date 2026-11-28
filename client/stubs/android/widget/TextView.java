@@ -8,4 +8,7 @@ public class TextView extends android.view.View {
     public void setSingleLine() { throw new RuntimeException(); }
     public void setTextSize(float s) { throw new RuntimeException(); }
     public CharSequence getText() { throw new RuntimeException(); }
+    public void setShadowLayer(float radius, float dx, float dy, int color) { throw new RuntimeException(); }
+    public void setGravity(int gravity) { throw new RuntimeException(); }
+    public void setMaxLines(int n) { throw new RuntimeException(); }
 }

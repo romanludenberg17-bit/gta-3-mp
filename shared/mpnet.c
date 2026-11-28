@@ -1,5 +1,9 @@
 /* GTA3MP client networking core. See mpnet.h. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "mpnet.h"
+#include "reliable.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -8,14 +12,12 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define JOIN_RESEND_MS   500
-#define CHAT_RESEND_MS   250
-#define CHAT_MAX_TRIES   20
-#define OUT_CHAT_MAX     8
-#define IN_DEDUP         64
 
 mpn_remote_t mpn_remote[GTA3MP_MAX_PLAYERS];
 int  mpn_my_id = -1;
@@ -27,13 +29,8 @@ mpn_chat_line mpn_chat[MPN_CHAT_LINES];
 int mpn_chat_head;
 int mpn_chat_count;
 void (*mpn_log)(const char *fmt, ...);
-
-typedef struct {
-    uint32_t id;
-    int      tries;
-    uint64_t next;
-    char     text[GTA3MP_CHAT_LEN];
-} out_chat_t;
+void (*mpn_rpc_cb)(const uint8_t *data, size_t len);
+void (*mpn_session_cb)(int started);
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static int      g_status = MPN_OFF;
@@ -45,17 +42,15 @@ static int      g_reconfigured;       /* set by mpn_configure, consumed by tick 
 static int      g_leave_pending;
 static uint64_t g_last_rx, g_next_join, g_next_sync;
 static uint32_t g_sync_seq;
-static uint32_t g_chat_id;
-static out_chat_t g_out[OUT_CHAT_MAX];
-static int      g_out_len;
-static uint32_t g_in_seen[IN_DEDUP];
-static int      g_in_pos;
+static uint32_t g_session;
+static rel_chan g_rel;                 /* out: under g_mu; in (expected): ticking thread */
 
 #define LOG(...) do { if (mpn_log) mpn_log(__VA_ARGS__); } while (0)
 
-static void chat_push(uint8_t from, const char *text, uint64_t t)
+static void chat_push(uint8_t from, uint32_t color, const char *text, uint64_t t)
 {
     mpn_chat_line *l = &mpn_chat[mpn_chat_head];
+    l->color = color;
     if (from == GTA3MP_SERVER_ID)
         snprintf(l->text, sizeof l->text, "%s", text);
     else if (from < GTA3MP_MAX_PLAYERS && mpn_remote[from].nick[0])
@@ -143,29 +138,64 @@ const char *mpn_status_text(void)
     return "?";
 }
 
-int mpn_send_chat(const char *text)
+int mpn_send_rpc(const void *data, size_t len)
 {
     int r = -1;
     pthread_mutex_lock(&g_mu);
-    if (g_status == MPN_CONNECTED && text && text[0] && g_out_len < OUT_CHAT_MAX) {
-        out_chat_t *m = &g_out[g_out_len++];
-        m->id = ++g_chat_id;
-        m->tries = 0;
-        m->next = 0;
-        snprintf(m->text, sizeof m->text, "%s", text);
-        r = 0;
-    }
+    if (g_status == MPN_CONNECTED)
+        r = rel_send(&g_rel, data, len);
     pthread_mutex_unlock(&g_mu);
     return r;
 }
 
+int mpn_send_chat(const char *text)
+{
+    if (!text || !text[0])
+        return -1;
+    rpc_w w;
+    rpc_begin(&w, RPC_C_CHAT);
+    rpc_str(&w, text);
+    return mpn_send_rpc(w.buf, w.n);
+}
+
 static void reset_session(void)
 {
+    int was = mpn_my_id >= 0;
     memset(mpn_remote, 0, sizeof mpn_remote);
     mpn_my_id = -1;
-    g_out_len = 0;
-    memset(g_in_seen, 0, sizeof g_in_seen);
-    g_in_pos = 0;
+    pthread_mutex_lock(&g_mu);
+    rel_reset(&g_rel);
+    pthread_mutex_unlock(&g_mu);
+    if (was && mpn_session_cb)
+        mpn_session_cb(0);
+}
+
+static uint32_t new_session_id(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint32_t v = (uint32_t)ts.tv_nsec ^ (uint32_t)ts.tv_sec * 2654435761u ^ (uint32_t)getpid() << 16;
+    return v ? v : 1;
+}
+
+static void emit(void *ctx, const void *p, size_t n);
+
+static void on_rpc(const uint8_t *d, size_t n, uint64_t now)
+{
+    if (d[0] == RPC_S_CHAT) {
+        rpc_r r;
+        rpc_rinit(&r, d, n);
+        uint8_t from = rpc_ru8(&r);
+        uint32_t color = rpc_ru32(&r);
+        const char *text = rpc_rstr(&r);
+        if (!r.err) {
+            chat_push(from, color, text, now);
+            LOG("chat [%u] %s", from, text);
+        }
+        return;
+    }
+    if (mpn_rpc_cb)
+        mpn_rpc_cb(d, n);
 }
 
 static void handle(const uint8_t *buf, size_t n, uint64_t now)
@@ -190,6 +220,8 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
             mpn_server_name[sizeof mpn_server_name - 1] = 0;
             g_status = MPN_CONNECTED;
             LOG("connected to '%s' as id %d", mpn_server_name, mpn_my_id);
+            if (mpn_session_cb)
+                mpn_session_cb(1);
         }
         break;
     }
@@ -257,45 +289,26 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
         p->has_state = 1;
         break;
     }
-    case PKT_S_CHAT: {
-        const pkt_s_chat *c = (const pkt_s_chat *)buf;
-        size_t hdr = sizeof(pkt_s_chat) - GTA3MP_CHAT_LEN;
-        if (n <= hdr || n > sizeof(pkt_s_chat))
+    case PKT_S_REL: {
+        if (g_status != MPN_CONNECTED)
             return;
-        pkt_chat_ack a;
-        mp_hdr_init(&a.h, PKT_C_CHAT_ACK);
-        a.msg_id = c->msg_id;
+        const uint8_t *d;
+        size_t dl;
+        if (rel_accept(&g_rel, buf, n, &d, &dl))
+            on_rpc(d, dl, now);
+        pkt_rel_ack a;
+        mp_hdr_init(&a.h, PKT_C_REL_ACK);
+        a.ack = rel_ack_value(&g_rel);
         sendp(&a, sizeof a);
-        for (int i = 0; i < IN_DEDUP; i++)
-            if (g_in_seen[i] == c->msg_id)
-                return;
-        g_in_seen[g_in_pos] = c->msg_id;
-        g_in_pos = (g_in_pos + 1) % IN_DEDUP;
-        char text[GTA3MP_CHAT_LEN];
-        size_t tl = n - hdr;
-        if (tl >= GTA3MP_CHAT_LEN)
-            tl = GTA3MP_CHAT_LEN - 1;
-        memcpy(text, c->text, tl);
-        text[tl] = 0;
-        chat_push(c->from, text, now);
-        LOG("chat [%u] %s", c->from, text);
         break;
     }
-    case PKT_S_CHAT_ACK: {
-        if (n < sizeof(pkt_chat_ack))
-            return;
-        uint32_t id = ((const pkt_chat_ack *)buf)->msg_id;
-        pthread_mutex_lock(&g_mu);
-        for (int i = 0; i < g_out_len; i++) {
-            if (g_out[i].id == id) {
-                memmove(&g_out[i], &g_out[i + 1], sizeof(out_chat_t) * (g_out_len - i - 1));
-                g_out_len--;
-                break;
-            }
+    case PKT_S_REL_ACK:
+        if (n >= sizeof(pkt_rel_ack)) {
+            pthread_mutex_lock(&g_mu);
+            rel_on_ack(&g_rel, ((const pkt_rel_ack *)buf)->ack);
+            pthread_mutex_unlock(&g_mu);
         }
-        pthread_mutex_unlock(&g_mu);
         break;
-    }
     }
 }
 
@@ -322,6 +335,7 @@ void mpn_tick(uint64_t now, const mp_state *local)
         }
         reset_session();
         mpn_tx_count = mpn_rx_count = 0;
+        g_session = new_session_id();
         if (open_sock() == 0) {
             g_status = MPN_CONNECTING;
             g_next_join = 0;
@@ -350,6 +364,7 @@ void mpn_tick(uint64_t now, const mp_state *local)
         LOG("connection lost");
         g_status = MPN_LOST;
         reset_session();
+        g_session = new_session_id();     /* the server must start a fresh session */
     }
 
     if (g_status == MPN_CONNECTING || g_status == MPN_LOST) {
@@ -360,6 +375,7 @@ void mpn_tick(uint64_t now, const mp_state *local)
             j.version = GTA3MP_PROTO_VERSION;
             j.model = g_model;
             memcpy(j.nick, g_nick, sizeof j.nick);
+            j.session = g_session;
             sendp(&j, sizeof j);
             g_next_join = now + JOIN_RESEND_MS;
         }
@@ -378,32 +394,19 @@ void mpn_tick(uint64_t now, const mp_state *local)
         g_next_sync = now + 1000 / GTA3MP_SYNC_HZ;
     } else if (!local && now >= g_next_sync) {
         /* keep-alive while there is no ped (menu, loading) */
-        pkt_chat_ack a;
-        mp_hdr_init(&a.h, PKT_C_CHAT_ACK);
-        a.msg_id = 0;
-        sendp(&a, sizeof a);
+        mp_hdr ping;
+        mp_hdr_init(&ping, PKT_C_PING);
+        sendp(&ping, sizeof ping);
         g_next_sync = now + 1000;
     }
 
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < g_out_len; i++) {
-        out_chat_t *m = &g_out[i];
-        if (m->next > now)
-            continue;
-        if (m->tries >= CHAT_MAX_TRIES) {
-            memmove(&g_out[i], &g_out[i + 1], sizeof(out_chat_t) * (g_out_len - i - 1));
-            g_out_len--;
-            i--;
-            continue;
-        }
-        pkt_c_chat c;
-        mp_hdr_init(&c.h, PKT_C_CHAT);
-        c.msg_id = m->id;
-        size_t tl = strlen(m->text);
-        memcpy(c.text, m->text, tl + 1);
-        sendp(&c, sizeof(pkt_c_chat) - GTA3MP_CHAT_LEN + tl + 1);
-        m->tries++;
-        m->next = now + CHAT_RESEND_MS;
-    }
+    rel_pump(&g_rel, now, PKT_C_REL, emit, NULL);
     pthread_mutex_unlock(&g_mu);
+}
+
+static void emit(void *ctx, const void *p, size_t n)
+{
+    (void)ctx;
+    sendp(p, n);
 }

@@ -9,6 +9,7 @@
 #ifndef GTA3MP_MPNET_H
 #define GTA3MP_MPNET_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "protocol.h"
 
@@ -35,9 +36,10 @@ typedef struct {
 
 #define MPN_CHAT_LINES 8
 typedef struct {
-    char     text[GTA3MP_NICK_LEN + GTA3MP_CHAT_LEN + 4];
+    char     text[GTA3MP_NICK_LEN + 512];
     uint64_t t;
     uint8_t  from;
+    uint32_t color;      /* 0xRRGGBBAA */
 } mpn_chat_line;
 
 extern mpn_remote_t mpn_remote[GTA3MP_MAX_PLAYERS];
@@ -58,6 +60,12 @@ int  mpn_configure(const char *ip, int port, const char *nick, uint16_t model);
 void mpn_disconnect(void);
 int  mpn_status(void);
 int  mpn_send_chat(const char *text);
+/* queue an RPC (first byte = RPC_C_*) on the reliable channel; any thread */
+int  mpn_send_rpc(const void *data, size_t len);
+/* called (on the ticking thread) for every RPC from the server except RPC_S_CHAT */
+extern void (*mpn_rpc_cb)(const uint8_t *data, size_t len);
+/* called when a new session starts (WELCOME) and when it ends */
+extern void (*mpn_session_cb)(int started);
 const char *mpn_status_text(void);
 
 /* Call once per game frame. `local` may be NULL (no player yet). */
