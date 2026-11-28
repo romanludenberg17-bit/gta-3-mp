@@ -1809,9 +1809,10 @@ static void *hook_RwFrameUpdateObjects(void *frame)
         if (rwcam && FLD(rwcam, 8, void *) == frame) {
             /* over the right shoulder, closer, like GTA SA aiming */
             float *m = (float *)((uint8_t *)frame + RWFRAME_MODELLING);
-            float *right = m, *up = m + 4, *at = m + 8, *pos = m + 12;
+            float *right = m, *up = m + 4, *pos = m + 12;
             for (int k = 0; k < 3; k++)
-                pos[k] += at[k] * 1.1f - right[k] * 0.55f + up[k] * 0.12f;
+                pos[k] += -right[k] * 0.35f + up[k] * 0.05f;   /* 0.5.4 moved 1.1 m forward:
+                                                                    it went through the player */
         }
     } else if (frame && G.TheCamera && car_view_active()) {
         void *rwcam = FLD(G.TheCamera, OFF_CAMERA_RWCAMERA, void *);
@@ -1821,7 +1822,18 @@ static void *hook_RwFrameUpdateObjects(void *frame)
             /* a bit lower and looking straighter than the game's chase camera */
             if (now_ms() - g_car_pitch_t > 1500)
                 g_car_pitch *= 0.96f;
-            float back = 0.3f, lift = -0.3f + g_car_pitch * 0.9f, tilt = -0.05f + g_car_pitch * 0.3f;
+            /* a couple of degrees down: the road, not the whole city. Looking up brings the
+             * camera low and close to the car (bumper and asphalt), not to the sky. */
+            float p = g_car_pitch;
+            float back = 0.3f, lift = -0.3f, tilt = 0.035f;
+            if (p > 0) {
+                lift += p * 0.9f;
+                tilt += p * 0.3f;
+            } else {
+                back += p * 1.6f;                /* closer */
+                lift += p * 0.7f;                /* lower */
+                tilt += p * 0.06f;               /* only slightly up */
+            }
             for (int k = 0; k < 3; k++)
                 pos[k] += -at[k] * back + up[k] * lift;
             /* pitch down: rotate at/up around right by `tilt` radians */
@@ -1841,12 +1853,36 @@ static void *hook_RwFrameUpdateObjects(void *frame)
 static void hook_CDraw_SetFOV(float fov)
 {
     if (g_aim_active)
-        fov = 52.f;                       /* aiming zoom */
+        fov = 55.f;                       /* aiming zoom, still 3rd person */
     if (car_view_active()) {
         float extra = g_car_speed * 20.f;
         fov = g_car_fov + (extra > 12.f ? 12.f : extra);
     }
     orig_CDraw_SetFOV(fov);
+}
+
+/* The game shoots along the ray through CHairMult (0.53, 0.40 of the screen). While
+ * aiming it is moved to the centre, where the SA-style crosshair is; restored after. */
+static void aim_mult(int on)
+{
+    static int saved;
+    static float orig[2];
+    if (!G.TheCamera)
+        return;
+    float *m = (float *)((uint8_t *)G.TheCamera + OFF_CAM_CHAIR_MULT);
+    if (on) {
+        if (!saved) {
+            orig[0] = m[0];
+            orig[1] = m[1];
+            saved = 1;
+        }
+        m[0] = 0.5f;
+        m[1] = 0.5f;
+    } else if (saved) {
+        m[0] = orig[0];
+        m[1] = orig[1];
+        saved = 0;
+    }
 }
 
 static void hook_CPad_UpdatePads(void)
@@ -1857,6 +1893,7 @@ static void hook_CPad_UpdatePads(void)
     if (!g_cam_modern) {
         g_car_view = 0;
         g_aim_active = 0;
+        aim_mult(0);
         if (g_mouse_cam_set) {           /* switched off: back to the classic camera */
             *G.CCamera_m_bUseMouse3rdPerson = 0;
             g_mouse_cam_set = 0;
@@ -1865,6 +1902,7 @@ static void hook_CPad_UpdatePads(void)
     }
     if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE]) {
         g_aim_active = 0;
+        aim_mult(0);
         return;                          /* pause menu uses the pointer itself */
     }
     void *me = G.FindPlayerPed();
@@ -1873,6 +1911,7 @@ static void hook_CPad_UpdatePads(void)
     {
         int8_t slot = me ? FLD(me, OFF_PED_CURWEAPON, int8_t) : -1;
         g_aim_active = !veh && me && g_aim_hold && slot >= 2 && slot <= 11;
+        aim_mult(g_aim_active);
         uint8_t *cam = g_aim_active ? active_cam() : NULL;
         if (cam) {
             /* the player turns with the camera while aiming (strafe-like) */
@@ -1953,15 +1992,8 @@ static int crosshair_pos(void)
     if (!me)
         return -1;
     int8_t slot = FLD(me, OFF_PED_CURWEAPON, int8_t);
-    const float *mult = (const float *)((uint8_t *)G.TheCamera + OFF_CAM_CHAIR_MULT);
-    float mx = mult[0] > 0.2f && mult[0] < 0.8f ? mult[0] : 0.53f;
-    float my = mult[1] > 0.2f && mult[1] < 0.8f ? mult[1] : 0.40f;
-    /* the shot follows the game camera's ray (FOV 70: Process_FollowPedWithMouse);
-     * we render with FOV 52, so the same ray lands further from the centre */
-    float k = tanf(35.f * 3.14159265f / 180.f) / tanf(26.f * 3.14159265f / 180.f);
-    mx = 0.5f + (mx - 0.5f) * k;
-    my = 0.5f + (my - 0.5f) * k;
-    return (slot == 4 ? 1 << 29 : 0) | ((int)(mx * 10000) << 15) | (int)(my * 10000);
+    /* while aiming the game's aim point (CHairMult) is the screen centre (aim_mult) */
+    return (slot == 4 ? 1 << 29 : 0) | (5000 << 15) | 5000;
 }
 
 /* the 🎯 button: on foot with the modern camera, any weapon */
@@ -2047,6 +2079,42 @@ JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeChat(JNIEnv *env, jclass cls, js
     char t[GTA3MP_CHAT_LEN];
     jstr(env, text, t, sizeof t);
     return mpn_send_chat(t);
+}
+
+/* 0 = ok, 1 = invalid characters/length, 2 = forbidden word */
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeNickCheck(JNIEnv *env, jclass cls, jstring jn)
+{
+    (void)cls;
+    const char *n = (*env)->GetStringUTFChars(env, jn, NULL);
+    int r = !n || !mp_nick_valid(n) ? 1 : mp_nick_bad_word(n) ? 2 : 0;
+    if (n)
+        (*env)->ReleaseStringUTFChars(env, jn, n);
+    return r;
+}
+
+/* connection outcome for the Java UI: status * 100 + deny reason */
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeConnState(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return mpn_status() * 100 + mpn_deny_reason;
+}
+
+/* is there a game touch button or HUD element (weapon icon, radar...) at x, y (pixels)? */
+static int (*Touchscreen_GetButtonAt)(void *ts, float x, float y);
+static int (*Touchscreen_GetHUDElementAt)(void *ts, float x, float y);
+static void *g_touchscreen;
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeGameButtonAt(JNIEnv *env, jclass cls, jfloat x, jfloat y)
+{
+    (void)env;
+    (void)cls;
+    if (!g_touchscreen || !Touchscreen_GetButtonAt)
+        return -1;                       /* unknown: Java falls back to drag-to-look */
+    if (Touchscreen_GetButtonAt(g_touchscreen, x, y) < 32)
+        return 1;
+    if (Touchscreen_GetHUDElementAt && Touchscreen_GetHUDElementAt(g_touchscreen, x, y) < 32)
+        return 1;
+    return 0;
 }
 
 JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativeStatus(JNIEnv *env, jclass cls)
@@ -2359,6 +2427,9 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
         if (got_hook("_ZN4CPed13InflictDamageEPv11eWeaponTypef14ePedPieceTypesh",
                      (void *)hook_CPed_InflictDamage, (void **)&orig_CPed_InflictDamage) != 0)
             orig_CPed_InflictDamage = G.CPed_InflictDamage;
+        g_touchscreen = dlsym(g_r1, "GTouchscreen");     /* a static Touchscreen object */
+        *(void **)&Touchscreen_GetButtonAt = dlsym(g_r1, "_ZN11Touchscreen11GetButtonAtEff");
+        *(void **)&Touchscreen_GetHUDElementAt = dlsym(g_r1, "_ZN11Touchscreen15GetHUDElementAtEff");
         *(void **)&CMenuManager_RequestFrontEndShutDown =
             dlsym(g_r1, "_ZN12CMenuManager23RequestFrontEndShutDownEv");
         /* optional: the multiplayer works without them */

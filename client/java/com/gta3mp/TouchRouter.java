@@ -56,9 +56,8 @@ final class TouchRouter implements InvocationHandler {
      * stick (left, lower part) and the bottom-right corner (gas/brake/sprint) */
     static boolean lookArea(float x, float y) {
         float w = Ui.screenW, h = Ui.screenH;
-        if (x < w * 0.40f && (y > h * 0.45f || x < w * 0.12f)) return false;
-        if (x > w * 0.70f && y > h * 0.64f) return false;
-        return y > h * 0.10f;                    // not over the top bar (pills, HUD)
+        if (x < w * 0.33f && y > h * 0.40f) return false;   // the movement stick
+        return y > h * 0.08f;                    // not over the top bar (pills)
     }
 
     private int aim = -1;                        // finger holding the 🎯 button
@@ -77,9 +76,20 @@ final class TouchRouter implements InvocationHandler {
                 return true;                     // the game never sees this finger
             }
             if (look < 0 && cand < 0 && lookArea(x, y) && MP.lookAllowed()) {
-                cand = pid;                      // the game gets it; a drag makes it ours
-                cx0 = x;
-                cy0 = y;
+                // like GTA SA: a finger that is not on a game button turns the camera at
+                // once; the game itself tells where its buttons are (Touchscreen::GetButtonAt)
+                int b = MP.nativeGameButtonAt(x, y);
+                if (b == 0) {
+                    look = pid;
+                    lx = x;
+                    ly = y;
+                    return true;
+                }
+                if (b < 0) {                     // unknown: the game gets it, a drag makes it ours
+                    cand = pid;
+                    cx0 = x;
+                    cy0 = y;
+                }
             }
         }
         if (cand >= 0 && look < 0 && a == MotionEvent.ACTION_MOVE) {

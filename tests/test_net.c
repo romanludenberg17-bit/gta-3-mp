@@ -207,6 +207,16 @@ int main(int argc, char **argv)
         int back = mpn_status() == MPN_CONNECTED;
         printf("reconnect: configure=%d first=%d lost=%d back=%d\n", r, first, lost, back);
         ok = r == 0 && first && lost && back;
+        /* a nick with a forbidden word is refused with its own reason */
+        mpn_configure("127.0.0.1", port, "xX_P1dor_Xx", 0);
+        t0 = now_ms();
+        while (mpn_status() != MPN_DENIED && now_ms() - t0 < 3000) {
+            mpn_tick(now_ms(), &me);
+            sleep_ms(10);
+        }
+        int word = mpn_status() == MPN_DENIED && mpn_deny_reason == DENY_NICK_WORD;
+        printf("forbidden nick: %s\n", word ? "denied" : "NOT denied");
+        ok = ok && word && !mp_nick_bad_word("Rommy") && mp_nick_bad_word("SuKa228");
         mpn_disconnect();
         mpn_tick(now_ms(), NULL);
         kill(srv, SIGTERM);

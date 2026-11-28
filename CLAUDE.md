@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.5.5** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
+UDP server. Current version **0.5.7** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
 skins shop, house interiors, roles, custom overlay UI, 3D markers, autostart, swipe camera).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
@@ -161,6 +161,13 @@ AOSP testkey into `tools/cache/` (git-ignored).
    claimed by dragging (> 28 dp) anywhere in `lookArea` (all but the stick corner and the
    bottom-right buttons): the game got its DOWN, so it gets POINTER_UP (or CANCEL when it was the
    only finger) at the moment of the claim; taps/holds on game buttons are untouched.
+   0.5.7: a finger that is NOT on a game button/HUD element becomes the look finger at once
+   (`nativeGameButtonAt` -> `Touchscreen::GetButtonAt/GetHUDElementAt(&GTouchscreen, x, y)`,
+   32 = none; GTouchscreen is a static object); drag-to-claim stays as the fallback.
+31. **Nicks**: `mp_nick_bad_word()` (shared/protocol.h, leetspeak-normalised) -> `DENY_NICK_WORD`;
+   Java explains refusals in Russian (`nativeConnState` = status*100 + reason, `nativeNickCheck`).
+   Aiming: CHairMult is set to the screen centre while aiming (`aim_mult`), camera only shifted to
+   the shoulder (no forward move: 0.5.4 went through the player). Admin 🛡 pill left of "Чат".
 
 30. **Aiming (0.5.4)**: Java button with the game's own icon (`assets/es2/lockon.png`), shown on
    foot with any weapon; TouchRouter claims its finger. Guns/throwables (slot >= 2): our SA-style

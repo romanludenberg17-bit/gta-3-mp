@@ -310,6 +310,11 @@ static void handle_join(const struct sockaddr_in *from, const pkt_c_join *j)
         send_to(from, &d, sizeof d);
         return;
     }
+    if (mp_nick_bad_word(nick)) {
+        d.reason = DENY_NICK_WORD;
+        send_to(from, &d, sizeof d);
+        return;
+    }
 
     int id = find_client(from);
     if (id >= 0 && g_cl[id].session != j->session)

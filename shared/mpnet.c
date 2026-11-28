@@ -136,6 +136,7 @@ const char *mpn_status_text(void)
         case DENY_VERSION:  return "denied: version mismatch";
         case DENY_FULL:     return "denied: server is full";
         case DENY_BAD_NICK: return "denied: nick invalid or taken";
+        case DENY_NICK_WORD: return "denied: forbidden word in the nick";
         }
         return "denied";
     case MPN_KICKED:     return "kicked";

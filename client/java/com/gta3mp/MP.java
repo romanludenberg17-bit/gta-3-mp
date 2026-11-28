@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.5.5";
+    public static final String VERSION = "0.5.7";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -72,6 +72,9 @@ public final class MP {
     static native int nativeCrosshair();
     static native int nativeAimButton();
     static native void nativeSetAim(int on);
+    static native int nativeGameButtonAt(float x, float y);
+    static native int nativeNickCheck(String nick);
+    static native int nativeConnState();
 
     static TextView chatView, gameText;
     static Button menuButton;
@@ -356,7 +359,7 @@ public final class MP {
             adminButton.setVisibility(View.GONE);
             act.addContentView(adminButton, Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL,
-                Ui.dp(185), Ui.dp(6)));
+                -Ui.dp(152), Ui.dp(6)));           // left of "Чат": the game's camera button is right
         }
         adminButton.setVisibility(nativeMyRole() > 0 ? View.VISIBLE : View.GONE);
     }
@@ -737,6 +740,8 @@ public final class MP {
                 String n = nick.getText().toString().trim();
                 String h = host.getText().toString().trim();
                 if (h.length() == 0) { toast("Укажите сервер"); return; }
+                String bad = nickProblem(n);
+                if (bad != null) { toast(bad); return; }
                 panel.close();
                 prefs().edit().putString("nick", n).putString("host", h).putInt("port", prt)
                     .putInt("online", 1).putInt("spawn", sp).commit();
@@ -999,12 +1004,54 @@ public final class MP {
             toast("GTA3MP: не удалось найти сервер " + host);
             return;
         }
+        String bad = nickProblem(nick);
+        if (bad != null) { toast(bad); reopenConnect(); return; }
         int r = nativeConnect(ip, port, nick);
-        if (r == -2) { toast("GTA3MP: неверный ник (3-23 символа, без пробелов)"); return; }
+        if (r == -2) { toast(nickProblem("")); reopenConnect(); return; }
         if (r != 0) { toast("GTA3MP: ошибка подключения (" + r + ")"); return; }
         toast("GTA3MP: подключение к " + host + ":" + port + "...");
-        try { Thread.sleep(4000); } catch (InterruptedException e) { }
+        // watch the outcome for a while and explain refusals in plain words
+        long until = System.currentTimeMillis() + 12000;
+        boolean inUseShown = false;
+        while (System.currentTimeMillis() < until) {
+            try { Thread.sleep(300); } catch (InterruptedException e) { return; }
+            int st = nativeConnState(), status = st / 100, reason = st % 100;
+            if (status == 2) { toast("GTA3MP: подключено"); return; }            // MPN_CONNECTED
+            if (status == 3) {                                                  // MPN_DENIED
+                String why;
+                switch (reason) {
+                    case 1: why = "Версия игры и сервера не совпадает — обновите APK/сервер"; break;
+                    case 2: why = "Сервер заполнен, попробуйте позже"; break;
+                    case 3: why = "Некорректный никнейм: только латиница, цифры и _ . -, от 3 до 23 символов"; break;
+                    case 5: why = "Недопустимый никнейм: ругательства и запрещённые слова нельзя"; break;
+                    default: why = "Сервер отклонил подключение"; break;
+                }
+                toast("GTA3MP: " + why);
+                reopenConnect();
+                return;
+            }
+            if (reason == 4 && !inUseShown) {                                   // DENY_NICK_IN_USE
+                inUseShown = true;
+                toast("GTA3MP: этот никнейм уже используется на сервере. Если это вы — подождите "
+                    + "несколько секунд, иначе смените ник (долгое нажатие на «Чат»)");
+            }
+        }
         toast("GTA3MP: " + nativeStatus());
+    }
+
+    /** null if the nick is fine, else what is wrong (Russian) */
+    static String nickProblem(String n) {
+        int r;
+        try { r = nativeNickCheck(n == null ? "" : n); } catch (Throwable t) { return null; }
+        if (r == 1) return "Некорректный никнейм: только латиница, цифры и _ . -, от 3 до 23 символов, без пробелов";
+        if (r == 2) return "Недопустимый никнейм: ругательства и запрещённые слова нельзя";
+        return null;
+    }
+
+    static void reopenConnect() {
+        ui.postDelayed(new Runnable() {
+            public void run() { try { showConnectDialog(); } catch (Throwable t) { } }
+        }, 1500);
     }
 
     static void ensureChatButton() {

@@ -106,6 +106,7 @@ enum {
     DENY_FULL       = 2,
     DENY_BAD_NICK   = 3,
     DENY_NICK_IN_USE = 4,  /* the nick is still connected: the client keeps retrying */
+    DENY_NICK_WORD  = 5,   /* the nick contains a forbidden word */
 };
 
 /* kick reason that asks the client to rejoin at once (server-side resync) */
@@ -275,6 +276,42 @@ static inline int mp_nick_valid(const char *n)
             return 0;
     }
     return len >= 3;
+}
+
+/* forbidden words in nicks (also leetspeak: 0=o 1=i 3=e 4=a 5=s 7=t @=a $=s) */
+static inline int mp_nick_bad_word(const char *n)
+{
+    static const char *const BAD[] = {
+        "fuck", "shit", "bitch", "cunt", "nigg", "whore", "faggot", "dick", "pussy", "porn",
+        "pidor", "pidar", "pidr", "huy", "hui", "xuy", "xyu", "huesos", "blya", "blyat", "blyad",
+        "suka", "cyka", "ebat", "eban", "eblan", "ebal", "yeban", "pizd", "pizda", "mudak", "mudil",
+        "gandon", "zalup", "dolbaeb", "dolboeb", "shlyuh", "shluh", "gondon", "huila", "xuila",
+        "hitler", "nazi", "server", "gta3mp", NULL};
+    char low[GTA3MP_NICK_LEN];
+    int i = 0;
+    for (; n[i] && i < GTA3MP_NICK_LEN - 1; i++) {
+        char c = n[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        switch (c) {
+        case '0': c = 'o'; break;
+        case '1': c = 'i'; break;
+        case '3': c = 'e'; break;
+        case '4': case '@': c = 'a'; break;
+        case '5': case '$': c = 's'; break;
+        case '7': c = 't'; break;
+        }
+        low[i] = c;
+    }
+    low[i] = 0;
+    for (int k = 0; BAD[k]; k++) {
+        const char *w = BAD[k];
+        for (const char *p = low; *p; p++) {
+            int j = 0;
+            while (w[j] && p[j] == w[j]) j++;
+            if (!w[j]) return 1;
+        }
+    }
+    return 0;
 }
 
 #endif
