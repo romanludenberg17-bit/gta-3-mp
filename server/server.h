@@ -19,6 +19,9 @@ const mp_state *srv_state(int id);          /* NULL until the first SYNC */
 void        srv_rpc(int id, const void *data, size_t len);
 void        srv_chat(int to, uint8_t from, uint32_t color, const char *text);
 void        srv_kick(int id, const char *reason);
+void        srv_set_role(int id, int role);    /* MP_ROLE_*, shown in the roster */
+void        srv_set_world(int id, int world);  /* players only see others in the same world */
+int         srv_world(int id);
 
 /* global markers: kept by the core and sent to every player that joins */
 int         srv_marker_set(int marker_id, float x, float y, float z, float radius,

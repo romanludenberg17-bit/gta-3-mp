@@ -47,6 +47,8 @@ typedef struct {
     uint32_t last_seq;
     int      has_state;
     mp_state st;
+    uint8_t  role;       /* MP_ROLE_* */
+    int      world;      /* virtual world: SYNC is relayed within the same world only */
     rel_chan rel;        /* reliable RPCs both ways */
 } client_t;
 
@@ -202,6 +204,7 @@ static void send_roster_to(int to)
         mp_roster_entry *e = &r.e[r.count++];
         e->id = (uint8_t)i;
         e->model = g_cl[i].model;
+        e->role = g_cl[i].role;
         memcpy(e->nick, g_cl[i].nick, GTA3MP_NICK_LEN);
     }
     send_to(&g_cl[to].addr, &r, ROSTER_PKT_SIZE(r.count));
@@ -222,6 +225,25 @@ static void drop_client(int i, const char *why)
     script_on_disconnect(i, why);
     memset(&g_cl[i], 0, sizeof g_cl[i]);
     send_roster_all();
+}
+
+void srv_set_role(int id, int role)
+{
+    if (!srv_connected(id) || g_cl[id].role == (uint8_t)role)
+        return;
+    g_cl[id].role = (uint8_t)role;
+    send_roster_all();
+}
+
+void srv_set_world(int id, int world)
+{
+    if (srv_connected(id))
+        g_cl[id].world = world;
+}
+
+int srv_world(int id)
+{
+    return srv_connected(id) ? g_cl[id].world : 0;
 }
 
 void srv_kick(int i, const char *reason)
@@ -275,7 +297,13 @@ static void handle_join(const struct sockaddr_in *from, const pkt_c_join *j)
         return;
     }
     for (int i = 0; i < g_max; i++) {
-        if (g_cl[i].used && strcmp(g_cl[i].nick, nick) == 0) {
+        if (g_cl[i].used && !g_cl[i].is_bot && strcmp(g_cl[i].nick, nick) == 0) {
+            /* the same player reconnecting from a new address (mobile network /
+             * NAT change) while the old session has gone quiet: take it over */
+            if (now_ms() - g_cl[i].last_seen > 2500) {
+                drop_client(i, "reconnect");
+                break;
+            }
             d.reason = DENY_BAD_NICK;     /* nick already taken */
             send_to(from, &d, sizeof d);
             return;
@@ -325,7 +353,7 @@ static void handle_sync(int id, const pkt_c_sync *s)
     o.seq = s->seq;
     o.st = s->st;
     for (int i = 0; i < g_max; i++)
-        if (i != id && g_cl[i].used)
+        if (i != id && g_cl[i].used && g_cl[i].world == c->world)
             send_to(&g_cl[i].addr, &o, sizeof o);
 }
 

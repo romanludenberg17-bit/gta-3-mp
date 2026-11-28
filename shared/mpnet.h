@@ -26,6 +26,7 @@ typedef struct {
     int      used;          /* present in the latest roster */
     char     nick[GTA3MP_NICK_LEN];
     uint16_t model;
+    uint8_t  role;          /* MP_ROLE_* */
     int      has_state;
     uint32_t seq;
     mp_state st;            /* newest state */

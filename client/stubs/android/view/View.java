@@ -19,6 +19,8 @@ public class View {
     public void setFocusable(boolean b) { throw new RuntimeException(); }
     public void setOnClickListener(OnClickListener l) { throw new RuntimeException(); }
     public void setOnLongClickListener(OnLongClickListener l) { throw new RuntimeException(); }
+    public void setOnTouchListener(OnTouchListener l) { throw new RuntimeException(); }
+    public interface OnTouchListener { boolean onTouch(View v, MotionEvent e); }
     public interface OnClickListener { void onClick(View v); }
     public interface OnLongClickListener { boolean onLongClick(View v); }
 }

@@ -15,20 +15,30 @@ local CFG = {
     house_tax = 50,                -- per PayDay
     sell_back = 0.7,               -- the state buys houses/businesses back at 70%
     cheap_skins = { 1, 2, 3, 4 },  -- a new player gets one of these (never Claude)
+    owner = "rommy",               -- server owner: gold nick with a crown, full admin rights
+    -- house interior: Claude's Portland hideout room (floor from the main.scm pickups there);
+    -- every house is its own virtual world, so owners do not meet each other inside
+    interior = { spawn = { 869.6, -311.8, 8.5, 90 }, exit = { 877.6, -311.8, 8.5 }, menu = { 863.6, -315.0, 8.5 } },
     spawn = { x = 1144.25, y = -596.875, z = 13.875, h = 90 },   -- Portland hospital (main.scm)
 }
 
 -- ======================================================================
 -- world data (coordinates from the game's main.scm; z = -100 means "ground")
 -- ======================================================================
+-- Positions are real spots from the game's main.scm (pickup / contact coordinates),
+-- so they are on reachable ground with a known height.
+local WORLD_VERSION = 2          -- bump when default positions change (data is migrated)
 local DEFAULT_HOUSES = {
-    { x = 893.5,  y = -306.0, z = -100, price = 15000, name = "Убежище в Портленде" },
-    { x = 1230.0, y = -310.0, z = -100, price = 25000, name = "Квартира у мамы Тони" },
-    { x = 1430.0, y = -200.0, z = -100, price = 90000, name = "Вилла в Сент-Маркс" },
-    { x = 1260.0, y = -80.0,  z = -100, price = 30000, name = "Дом у гаража 8-Болла" },
-    { x = 1180.0, y = -860.0, z = -100, price = 20000, name = "Квартира в Трентоне" },
-    { x = 950.0,  y = -245.0, z = -100, price = 18000, name = "Дом в Хепберн-Хайтс" },
-    { x = 880.0,  y = -440.0, z = -100, price = 22000, name = "Квартира в Квартале красных фонарей" },
+    { x = 889.5,  y = -305.8,  z = 8.7,  price = 15000,  name = "Убежище в Портленде" },
+    { x = 938.5,  y = -181.9,  z = 4.9,  price = 18000,  name = "Дом в Хепберн-Хайтс" },
+    { x = 972.9,  y = -413.2,  z = 15.1, price = 22000,  name = "Квартира в Квартале красных фонарей" },
+    { x = 918.0,  y = -735.9,  z = 14.6, price = 20000,  name = "Квартира в Чайна-тауне" },
+    { x = 1061.9, y = -567.7,  z = 16.6, price = 30000,  name = "Квартира в Портленд-Вью" },
+    { x = 1236.0, y = -920.6,  z = 15.1, price = 25000,  name = "Квартира в Трентоне" },
+    { x = 1141.8, y = -63.0,   z = 7.4,  price = 35000,  name = "Дом в Харвуде" },
+    { x = 1267.6, y = -296.6,  z = 39.9, price = 60000,  name = "Дом в Сент-Маркс" },
+    { x = 1387.7, y = -456.5,  z = 49.6, price = 120000, name = "Вилла в Сент-Маркс" },
+    { x = 1391.1, y = -1023.5, z = 11.9, price = 40000,  name = "Дом у гавани Портленда" },
 }
 
 local BIZ_TYPES = {
@@ -41,17 +51,17 @@ local BIZ_TYPES = {
 }
 
 local DEFAULT_BUSINESSES = {
-    { type = "club",  x = 892.75,  y = -425.75, z = 13.875, price = 120000, name = "Клуб Луиджи" },
-    { type = "food",  x = 1219.56, y = -321.0,  z = -100,   price = 60000,  name = "Ресторан мамы Тони" },
-    { type = "spray", x = 925.0,   y = -359.5,  z = 11.0,   price = 80000,  name = "Pay'n'Spray Портленд" },
-    { type = "ammo",  x = 879.19,  y = -810.0,  z = -100,   price = 150000, name = "Ammu-Nation Чайна-таун" },
-    { type = "bomb",  x = 1282.0,  y = -104.0,  z = -100,   price = 100000, name = "Мастерская 8-Болла" },
-    { type = "clothes", x = 1132.0, y = -590.0, z = -100,   price = 200000, name = "Магазин одежды у больницы" },
+    { type = "club",    x = 892.75,  y = -425.75, z = 13.875, price = 120000, name = "Клуб Луиджи" },
+    { type = "food",    x = 1219.56, y = -321.0,  z = -100,   price = 60000,  name = "Ресторан мамы Тони" },
+    { type = "spray",   x = 921.2,   y = -352.8,  z = 10.9,   price = 80000,  name = "Pay'n'Spray Портленд" },
+    { type = "ammo",    x = 1065.0,  y = -392.8,  z = 14.9,   price = 150000, name = "Ammu-Nation Портленд" },
+    { type = "bomb",    x = 1279.5,  y = -98.2,   z = 15.0,   price = 100000, name = "Мастерская 8-Болла" },
+    { type = "clothes", x = 1147.8,  y = -585.2,  z = 14.9,   price = 200000, name = "Магазин одежды у больницы" },
 }
 
 local GANGS = {
     { key = "leone",   name = "Мафия Леоне", color = 0xE0E0E0FF, x = 1455.69, y = -187.25, z = -100 },
-    { key = "triads",  name = "Триады",      color = 0x40C040FF, x = 900.0,   y = -790.0,  z = -100 },
+    { key = "triads",  name = "Триады",      color = 0x40C040FF, x = 883.2,   y = -806.2,  z = 15.0 },
     { key = "diablos", name = "Диабло",      color = 0xFF8020FF, x = 938.38,  y = -230.5,  z = -100 },
 }
 local GANG_RANKS = { "Новичок", "Боец", "Солдат", "Капо", "Правая рука", "Лидер" }
@@ -71,7 +81,7 @@ local JOB = {
 -- marker id ranges (global markers are 0..399, per-player 400..511)
 local M_JOB, M_HOUSE, M_BIZ, M_GANG, M_DELIVERY = 50, 100, 200, 300, 400
 local SPRITE_SAVE, SPRITE_WEAPON, SPRITE_SPRAY, SPRITE_BOMB = 17, 20, 18, 2
-local M_GPS = 401
+local M_GPS, M_INT_EXIT, M_INT_MENU = 401, 402, 403
 
 -- dialog ids
 local D = {
@@ -80,6 +90,7 @@ local D = {
     GANG_JOIN = 40, GANG_MENU = 41, GANG_DEPOSIT = 42, GANG_WITHDRAW = 43,
     JOB = 50, SPAWN = 60, NONE = 99,
     SKIN_SHOP = 70, SKIN_BUY = 71, WARDROBE = 72, SKIN_CAT = 73, GPS = 80, GPS_LIST = 81,
+    HOUSE_GUEST = 22, HOUSE_INSIDE = 23,
 }
 
 -- ======================================================================
@@ -108,6 +119,31 @@ for _, def in ipairs(DEFAULT_BUSINESSES) do          -- shops added in later ver
     end
 end
 for _, g in ipairs(GANGS) do gangdata[g.key] = gangdata[g.key] or { bank = 0, leader = nil } end
+
+-- move houses/businesses of older versions to the current positions (owners are kept)
+local meta = util.load("meta", { world = 1 })
+if (meta.world or 1) < WORLD_VERSION then
+    for i, def in ipairs(DEFAULT_HOUSES) do
+        local h = houses[i]
+        if h then h.x, h.y, h.z, h.name = def.x, def.y, def.z, def.name
+        else houses[i] = { x = def.x, y = def.y, z = def.z, price = def.price, name = def.name } end
+    end
+    local done = {}
+    for _, def in ipairs(DEFAULT_BUSINESSES) do
+        for _, b in ipairs(businesses) do
+            if b.type == def.type and not done[b] then
+                b.x, b.y, b.z, b.name = def.x, def.y, def.z, def.name
+                done[b] = true
+                break
+            end
+        end
+    end
+    meta.world = WORLD_VERSION
+    util.save("meta", meta)
+    util.save("houses", houses)
+    util.save("businesses", businesses)
+    print("world data migrated to version " .. WORLD_VERSION)
+end
 util.store("accounts", accounts)
 util.store("houses", houses)
 util.store("businesses", businesses)
@@ -191,16 +227,29 @@ local function show_login(id)
     end
 end
 
+local function role_of(a)
+    if a.name == CFG.owner then return 2 end
+    return (a.admin or 0) >= 1 and 1 or 0
+end
+
 local function after_login(id, new)
     local a = acc(id)
     a.last_ip = GetPlayerIP(id)
+    if a.name == CFG.owner then a.admin = 4 end           -- the owner always has every right
+    SetPlayerRole(id, role_of(a))
     if a.skin == nil then                          -- accounts from 0.2.0
         a.skin = CFG.cheap_skins[math.random(#CFG.cheap_skins)]
         a.skins = { [a.skin] = true }
     end
     SetPlayerSkin(id, a.skin)
     SetPlayerMoney(id, a.money)
-    apply_spawn(id, a.spawn ~= nil and a.spawn ~= "hospital")
+    local lp = a.last_pos
+    if lp and os.time() - (lp.t or 0) < 6 * 3600 then
+        apply_spawn(id, false)
+        SetPlayerPos(id, lp.x, lp.y, lp.z, lp.h or 0)    -- back where the player left
+    else
+        apply_spawn(id, a.spawn ~= nil and a.spawn ~= "hospital")
+    end
     local g = gang_of(a)
     if new then
         GameText(id, "Добро пожаловать в Либерти-Сити!", 4000, 0)
@@ -258,18 +307,59 @@ local function house_info(i)
         h.name or "Дом", i, util.money(h.price), util.money(CFG.house_tax), h.owner or "нет — продаётся")
 end
 
+-- ---- interiors: the house is a private virtual world inside the hideout room ----
+local function enter_house(id, i)
+    local p, h = P[id], houses[i]
+    local int = CFG.interior
+    p.inside = i
+    SetPlayerWorld(id, 1000 + i)
+    SetPlayerPos(id, int.spawn[1], int.spawn[2], int.spawn[3], int.spawn[4])
+    SetPlayerMarker(id, M_INT_EXIT, int.exit[1], int.exit[2], int.exit[3], 1.2, 0, 0, 2)
+    if h.owner == p.acc.name then
+        SetPlayerMarker(id, M_INT_MENU, int.menu[1], int.menu[2], int.menu[3], 1.2, 4, 0, 2)
+        GameText(id, "Добро пожаловать домой", 2500, 0)
+        util.info(id, "Жёлтая метка — шкаф и кровать (гардероб, отдых, сохранение). Красная — выход.")
+    else
+        GameText(id, h.name or "Дом", 2500, 0)
+        util.info(id, "Красная метка — выход на улицу.")
+    end
+end
+
+local function leave_house(id, teleport)
+    local p = P[id]
+    local i = p and p.inside
+    if not i then return end
+    p.inside = nil
+    SetPlayerWorld(id, 0)
+    RemovePlayerMarker(id, M_INT_EXIT)
+    RemovePlayerMarker(id, M_INT_MENU)
+    local h = houses[i]
+    if teleport and h then SetPlayerPos(id, h.x, h.y, h.z, 0) end
+end
+
 local function on_house_marker(id, i)
     local a, h = acc(id), houses[i]
     P[id].ctx = i
     if not h.owner then
-        ShowPlayerDialog(id, D.HOUSE_BUY, 0, "Дом продаётся", house_info(i), "Купить", "Отмена")
+        ShowPlayerDialog(id, D.HOUSE_BUY, 2, h.name or "Дом продаётся",
+            "🚪  Осмотреть внутри\t\n💰  Купить\t" .. util.money(h.price) .. "\nℹ️  Информация\t",
+            "Выбрать", "Закрыть")
     elseif h.owner == a.name then
         ShowPlayerDialog(id, D.HOUSE_MENU, 2, h.name or "Мой дом",
-            "Отдохнуть (100 HP)\nПоявляться здесь после смерти\nПродать государству за "
-            .. util.money(h.price * CFG.sell_back), "Выбрать", "Закрыть")
+            "🚪  Войти\t\n" .. (h.open and "🔓  Дверь открыта для гостей\tзакрыть" or "🔒  Дверь закрыта\tоткрыть") ..
+            "\n📍  Появляться здесь\t\n💰  Продать государству\t" .. util.money(h.price * CFG.sell_back),
+            "Выбрать", "Закрыть")
+    elseif h.open then
+        ShowPlayerDialog(id, D.HOUSE_GUEST, 0, h.name or "Дом", "Хозяин: " .. h.owner .. "\nДверь открыта. Зайти в гости?", "Войти", "Отмена")
     else
-        ShowPlayerDialog(id, D.NONE, 0, "Дом", house_info(i), "OK", "")
+        ShowPlayerDialog(id, D.NONE, 0, h.name or "Дом", "Хозяин: " .. h.owner .. "\n\n🔒 Дверь заперта.", "OK", "")
     end
+end
+
+local function house_inside_menu(id)
+    ShowPlayerDialog(id, D.HOUSE_INSIDE, 2, "🏠 Дома",
+        "😴  Отдохнуть\t100 HP\n👕  Гардероб\t\n💾  Сохраниться здесь\tпоявление после смерти\n🚪  Выйти на улицу\t",
+        "Выбрать", "Закрыть")
 end
 
 local function buy_house(id, i)
@@ -812,6 +902,7 @@ admin_cmds.makeadmin = { 3, function(id, args)
     if not t or not acc(t) or not lvl then return util.err(id, "/makeadmin [id] [0-3]") end
     acc(t).admin = math.floor(lvl)
     util.dirty("accounts")
+    SetPlayerRole(t, role_of(acc(t)))
     util.msg(t, C.YELLOW, "Ваш уровень администратора: " .. acc(t).admin)
 end }
 admin_cmds.payday = { 3, function() payday() end }
@@ -843,8 +934,20 @@ function OnPlayerConnect(id)
     show_login(id)
 end
 
+local function remember_pos(id)
+    local p = P[id]
+    if not (p and p.logged) or p.inside then return end     -- not from inside a house
+    local x, y, z = GetPlayerPos(id)
+    if x then p.acc.last_pos = { x = x, y = y, z = z, t = os.time() } end
+end
+
 function OnPlayerDisconnect(id, reason)
     local p = P[id]
+    remember_pos(id)
+    if p and p.logged and p.inside then
+        local h = houses[p.inside]
+        if h then p.acc.last_pos = { x = h.x, y = h.y, z = h.z, t = os.time() } end
+    end
     if p and p.logged then
         SendClientMessageToAll(C.GREY, p.name .. " вышел из игры (" .. reason .. ")")
         util.dirty("accounts")
@@ -857,9 +960,17 @@ function OnPlayerText(id, text)
         util.err(id, "Сначала войдите в аккаунт")
         return false
     end
-    local g = gang_of(acc(id))
+    local a = acc(id)
+    local g = gang_of(a)
     local tag = g and ("[" .. g.name .. "] ") or ""
-    SendClientMessageToAll(C.WHITE, tag .. acc(id).name .. "[" .. id .. "]: " .. text)
+    local role = role_of(a)
+    if role == 2 then
+        SendClientMessageToAll(0xFFC83CFF, "👑 " .. tag .. a.name .. "[" .. id .. "]: " .. text)
+    elseif role == 1 then
+        SendClientMessageToAll(0xFF5050FF, "[Админ] " .. tag .. a.name .. "[" .. id .. "]: " .. text)
+    else
+        SendClientMessageToAll(C.WHITE, tag .. a.name .. "[" .. id .. "]: " .. text)
+    end
     return false                                  -- we already sent it (with tags)
 end
 
@@ -954,11 +1065,29 @@ function OnDialogResponse(id, dialog, response, item, input)
         apply_spawn(id, false)
         util.info(id, "Место появления сохранено")
     elseif dialog == D.HOUSE_BUY then
-        buy_house(id, p.ctx)
+        if item == 0 then enter_house(id, p.ctx)
+        elseif item == 1 then buy_house(id, p.ctx)
+        else ShowPlayerDialog(id, D.NONE, 0, "Дом", house_info(p.ctx), "OK", "") end
+    elseif dialog == D.HOUSE_GUEST then
+        enter_house(id, p.ctx)
     elseif dialog == D.HOUSE_MENU then
+        local h = houses[p.ctx]
+        if not h or h.owner ~= a.name then return end
+        if item == 0 then enter_house(id, p.ctx)
+        elseif item == 1 then
+            h.open = not h.open
+            util.dirty("houses")
+            util.info(id, h.open and "Дверь открыта: гости могут заходить" or "Дверь закрыта")
+        elseif item == 2 then a.spawn = "house"; util.dirty("accounts"); apply_spawn(id, false); util.info(id, "Готово")
+        elseif item == 3 then sell_house(id) end
+    elseif dialog == D.HOUSE_INSIDE then
         if item == 0 then SetPlayerHealth(id, 100); util.msg(id, C.GREEN, "Вы отдохнули")
-        elseif item == 1 then a.spawn = "house"; util.dirty("accounts"); apply_spawn(id, false); util.info(id, "Готово")
-        elseif item == 2 then sell_house(id) end
+        elseif item == 1 then show_wardrobe(id)
+        elseif item == 2 then
+            a.spawn = "house"; util.dirty("accounts"); apply_spawn(id, false)
+            util.flush(true)
+            GameText(id, "Сохранено", 2000, 0)
+        elseif item == 3 then leave_house(id, true) end
     elseif dialog == D.BIZ_BUY then
         if item == 0 then biz_shop(id, p.ctx)
         elseif item == 1 then buy_biz(id, p.ctx)
@@ -1045,6 +1174,8 @@ function OnPlayerEnterMarker(id, m)
     if not acc(id) then return end
     if m == M_JOB then job_menu(id)
     elseif m == M_DELIVERY then if P[id].delivery then job_delivered(id) end
+    elseif m == M_INT_EXIT then leave_house(id, true)
+    elseif m == M_INT_MENU then house_inside_menu(id)
     elseif m == M_GPS then
         RemovePlayerMarker(id, M_GPS)
         GameText(id, "Вы прибыли: " .. (P[id].gps or ""), 2500, 1)
@@ -1068,6 +1199,7 @@ end
 
 function OnPlayerSpawn(id)
     if not acc(id) then return end
+    leave_house(id, false)
     SetPlayerMoney(id, acc(id).money)
     SetPlayerSkin(id, acc(id).skin or 1)
     apply_spawn(id, false)

@@ -28,5 +28,8 @@ int  rpcc_poll_ui(char *out, size_t cap);
 void rpcc_dialog_response(int id, int button, int item, const char *text);
 /* skin id the local player currently wears (sent in SYNC) */
 int  rpcc_local_skin(void);
+/* global marker the player stands in (-1 = none) and its "Действие" button */
+int  rpcc_marker_prompt(void);
+void rpcc_marker_action(void);
 
 #endif

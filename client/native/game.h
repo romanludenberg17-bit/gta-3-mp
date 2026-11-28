@@ -107,6 +107,12 @@ typedef struct {
     int    (*OS_ScreenGetHeight)(void);
     void  **vtbl_CCivilianPed;   /* _ZTV12CCivilianPed (points at offset-to-top) */
 
+    /* ---- autostart + modern camera ---- */
+    void   (*CMenuManager_DoSettingsBeforeStartingAGame)(void *menu);
+    uint8_t *FrontEndMenuManager;              /* CMenuManager */
+    uint8_t *CCamera_m_bUseMouse3rdPerson;
+    uint8_t *CPad_NewMouseControllerState;     /* CMouseControllerState: 7 bools, x +8, y +0xc */
+
     /* ---- free-roam mode (see freeroam_takeover in main.c) ---- */
     void   (*CTheScripts_Process)(void);
     void   (*CCutsceneMgr_DeleteCutsceneData)(void);
@@ -178,6 +184,13 @@ static inline int model_loaded(int mi)
 #define MARKERTYPE_CYLINDER 4
 /* CRect memory order (CRect::CRect(l,t,r,b): stp s0,s3,[x0]; stp s2,s1,[x0,#8]) */
 #define RECT(l, t, r, b) {(l), (b), (r), (t)}
+
+/* CMenuManager::DoSettingsBeforeStartingAGame: strb w10(1),[x9,#0x118] (m_bWantToRestart),
+ * strb wzr,[x9,#0x115] (m_bMenuActive) */
+#define OFF_MENU_ACTIVE     0x115
+/* CCam::Process_FollowPedWithMouse: ldr s3,[TheCamera,#0x1a0]; ldr s6,[TheCamera,#0x1a4]
+ * (m_fMouseAccelHorzntl, m_fMouseAccelVertical) */
+#define OFF_CAM_MOUSE_ACCEL 0x1a0
 
 #define OFF_PI_MONEY        0xd0   /* CPlayerInfo::Process: str w9,[x19,#0xd0] */
 #define OFF_PI_MONEY_SHOWN  0xd4   /* CHud::Draw prints [+0xd4] with "$%08d" */

@@ -3,6 +3,8 @@ function OnPlayerConnect(id)
     if GetPlayerName(id) ~= "Tester" then return end
     SetPlayerMoney(id, 1234)
     CreateMarker(5, 10, 20, 30, 2.0, 1, 17, 0)
+    SetPlayerMarker(id, 401, 10, 20, 30, 2.0)
+    SetPlayerRole(id, 2)
     ShowPlayerDialog(id, 7, 2, "Список", "один\nдва", "OK", "Нет")
     GameText(id, "Привет", 1500, 0)
     SetPlayerSkin(id, 47)

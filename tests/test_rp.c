@@ -163,7 +163,7 @@ int main(int argc, char **argv)
     int nm = 0;
     for (int i = 0; i < 400; i++)
         nm += markers[i];
-    CHECK(nm == 1 + 7 + 6 + 3);
+    CHECK(nm == 1 + 10 + 6 + 3);
     CHECK(skin >= 1 && skin <= 4);                /* a cheap starter skin, never Claude */
     printf("  register + markers: OK\n");
 
@@ -184,7 +184,7 @@ int main(int argc, char **argv)
     marker(101, 1);
     WAIT(last_dialog == 20, 2000);
     CHECK(last_dialog == 20);
-    answer(20, 1, -1, "");
+    answer(20, 1, 1, "");                    /* "Купить" */
     WAIT(chat_has("Недостаточно денег"), 2000);
     CHECK(chat_has("Недостаточно денег"));
     marker(101, 0);
@@ -197,7 +197,7 @@ int main(int argc, char **argv)
     last_dialog = -1;
     marker(101, 1);
     WAIT(last_dialog == 20, 2000);
-    answer(20, 1, -1, "");
+    answer(20, 1, 1, "");
     WAIT(money == 85500, 2000);
     CHECK(money == 85500 && marker_color[101] == 2);
     last_dialog = -1;
@@ -205,7 +205,15 @@ int main(int argc, char **argv)
     marker(101, 1);
     WAIT(last_dialog == 21, 2000);
     CHECK(last_dialog == 21);                    /* owner menu */
-    printf("  house purchase: OK\n");
+    answer(21, 1, 0, "");                        /* "Войти" */
+    WAIT(markers[402] && markers[403], 2000);
+    CHECK(markers[402] && markers[403]);         /* interior exit + wardrobe/bed */
+    marker(402, 1);                              /* walk out */
+    WAIT(!markers[402], 2000);
+    CHECK(!markers[402]);
+    marker(402, 0);
+    marker(101, 0);
+    printf("  house purchase + interior: OK\n");
 
     /* ---- business shop ---- */
     last_dialog = -1;
@@ -281,6 +289,7 @@ int main(int argc, char **argv)
     mpn_disconnect();
     pump(500);
     money = -1;
+    pos_set = 0;
     last_dialog = -1;
     mpn_configure("127.0.0.1", port, "Tester", 0);
     WAIT(last_dialog == 1, 3000);
@@ -293,6 +302,8 @@ int main(int argc, char **argv)
     answer(1, 1, -1, "secret1");
     WAIT(money == saved, 2000);
     CHECK(money == saved && skin == 0);      /* bought skin is remembered */
+    WAIT(pos_set > 0, 2000);
+    CHECK(pos_set > 0);                      /* back where the player left */
     printf("  login + persistence: OK\n");
 
     fprintf(console, "save\n");

@@ -162,6 +162,11 @@ static void f_a2u(const char *a, uint16_t *u) { while ((*u++ = (uint8_t)*a++)) ;
 static int f_w(void) { return 2400; }
 static int f_h(void) { return 1080; }
 
+static uint8_t fake_menu[0x800], fake_mouse3rd, fake_mouse[0x20] __attribute__((aligned(4)));
+static int n_dosettings, n_menu_process;
+static void f_dosettings(void *m) { if (m == fake_menu) n_dosettings++; fake_menu[OFF_MENU_ACTIVE] = 0; }
+static void f_menu_process(void *m) { (void)m; n_menu_process++; }
+
 static void setup_fake_game(void)
 {
     for (int i = 0; i < POOL_N; i++)
@@ -244,6 +249,12 @@ static void setup_fake_game(void)
     G.CStreaming_ms_aInfoForModel = fake_streaminfo;
     G.CDirectory_FindItem = f_finditem;
     G.CStreaming_ms_pExtraObjectsDir = &fake_dir_ptr;
+    G.FrontEndMenuManager = fake_menu;
+    G.CMenuManager_DoSettingsBeforeStartingAGame = f_dosettings;
+    G.CCamera_m_bUseMouse3rdPerson = &fake_mouse3rd;
+    G.CPad_NewMouseControllerState = fake_mouse;
+    orig_CMenuManager_Process = f_menu_process;
+    orig_CPad_UpdatePads = f_v;
     G.CStreaming_RequestModel = f_reqmodel;
     fake_player_vtbl[2 + VSLOT_SETMODELINDEX] = (void *)f_setmodel;
     fake_player_vtbl[2 + VSLOT_DELETERWOBJECT] = (void *)f_delrw;
@@ -405,6 +416,47 @@ static int test_crash_report(void)
     return 0;
 }
 
+/* autostart from the main menu + modern camera (pad hook) */
+static int test_menu_camera(void)
+{
+    int was = g_game_running;
+    g_game_running = 0;
+    fake_menu[OFF_MENU_ACTIVE] = 1;
+    hook_CMenuManager_Process(fake_menu);
+    CHECK(n_menu_process == 1 && n_dosettings == 0);       /* not armed */
+    g_autostart = 1;
+    for (int i = 0; i < 40; i++) {
+        hook_CMenuManager_Process(fake_menu);
+        sleep_ms(50);
+    }
+    CHECK(n_dosettings == 1 && fake_menu[OFF_MENU_ACTIVE] == 0);
+    fake_menu[OFF_MENU_ACTIVE] = 1;                         /* pause menu later: never again */
+    for (int i = 0; i < 40; i++) {
+        hook_CMenuManager_Process(fake_menu);
+        sleep_ms(50);
+    }
+    CHECK(n_dosettings == 1);
+    fake_menu[OFF_MENU_ACTIVE] = 0;
+    g_game_running = 1;
+    float *ms = (float *)(fake_mouse + 8);
+    ms[0] = 33.f;                                           /* the touch screen's fake mouse */
+    hook_CPad_UpdatePads();
+    CHECK(fake_mouse3rd == 0 && ms[0] == 33.f);             /* classic camera: untouched */
+    g_cam_modern = 1;
+    Java_com_gta3mp_MP_nativeLook(NULL, NULL, 4.f, -2.f);
+    Java_com_gta3mp_MP_nativeLook(NULL, NULL, 1.f, 0.f);
+    hook_CPad_UpdatePads();
+    CHECK(fake_mouse3rd == 1 && ms[0] == 5.f && ms[1] == -2.f);
+    hook_CPad_UpdatePads();
+    CHECK(ms[0] == 0.f && ms[1] == 0.f);                    /* deltas are consumed */
+    g_cam_modern = 0;
+    hook_CPad_UpdatePads();
+    CHECK(fake_mouse3rd == 0);
+    g_game_running = was;
+    printf("  autostart from the menu, swipe camera: OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) {
@@ -416,7 +468,7 @@ int main(int argc, char **argv)
     mpn_rpc_cb = rpcc_on_rpc;
     mpn_session_cb = rpcc_on_session;
     setup_fake_game();
-    if (test_got_hook(argv[2]) || test_crash_report() || test_freeroam())
+    if (test_got_hook(argv[2]) || test_crash_report() || test_freeroam() || test_menu_camera())
         return 1;
 
     srand((unsigned)getpid());
@@ -506,11 +558,21 @@ int main(int argc, char **argv)
                 got_t = 1;
         }
         CHECK(got_d && got_t);
-        /* the local ped stands at (10, 20, 30) = marker 5 */
-        int found = 0;
+        /* the local ped stands at (10, 20, 30) = global marker 5 and personal 401:
+         * the personal one triggers by itself, the global one waits for "Действие" */
+        int found = 0, found401 = 0;
+        for (int k = 0; k < mpn_chat_count; k++) {
+            if (strstr(mpn_chat[k].text, "entered 5")) found = 1;
+            if (strstr(mpn_chat[k].text, "entered 401")) found401 = 1;
+        }
+        CHECK(!found && found401);
+        CHECK(rpcc_marker_prompt() == 5);
+        rpcc_marker_action();
+        run_frames(300);
         for (int k = 0; k < mpn_chat_count; k++)
             if (strstr(mpn_chat[k].text, "entered 5")) found = 1;
         CHECK(found);
+        printf("  action button for global markers, personal ones automatic: OK\n");
         rpcc_dialog_response(7, 1, 1, "два");
         mpn_send_chat("/regular");
         run_frames(300);

@@ -177,6 +177,10 @@ static int game_resolve(void)
     RESOLVE(CDirectory_FindItem, "_ZN10CDirectory8FindItemEPKcRjS2_");
     RESOLVE(CStreaming_ms_pExtraObjectsDir, "_ZN10CStreaming19ms_pExtraObjectsDirE");
     RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
+    RESOLVE(CMenuManager_DoSettingsBeforeStartingAGame, "_ZN12CMenuManager29DoSettingsBeforeStartingAGameEv");
+    RESOLVE(FrontEndMenuManager, "FrontEndMenuManager");
+    RESOLVE(CCamera_m_bUseMouse3rdPerson, "_ZN7CCamera20m_bUseMouse3rdPersonE");
+    RESOLVE(CPad_NewMouseControllerState, "_ZN4CPad23NewMouseControllerStateE");
     g_ped_pool = dlsym(g_r1, "_ZN6CPools11ms_pPedPoolE");
     if (!g_ped_pool) {
         mp_log("missing symbol CPools::ms_pPedPool");
@@ -717,6 +721,24 @@ static void draw_text(float x, float y, const char *s)
     G.CFont_PrintString(x, y, w);
 }
 
+/* a small gold crown, bottom centre at (cx, yb), height h */
+static void draw_crown(float cx, float yb, float h)
+{
+    uint32_t gold = rgba(255, 200, 40, 255), dark = rgba(120, 80, 0, 220);
+    float w = h * 1.7f, sw = w * 0.22f;
+    float l = cx - w / 2, r = cx + w / 2, band = yb - h * 0.38f;
+    float o[4] = RECT(l - 1, band - 1, r + 1, yb + 1);
+    G.CSprite2d_DrawRect(o, &dark);
+    float b[4] = RECT(l, band, r, yb);
+    G.CSprite2d_DrawRect(b, &gold);
+    float s1[4] = RECT(l, yb - h * 0.8f, l + sw, band);
+    float s2[4] = RECT(cx - sw / 2, yb - h, cx + sw / 2, band);
+    float s3[4] = RECT(r - sw, yb - h * 0.8f, r, band);
+    G.CSprite2d_DrawRect(s1, &gold);
+    G.CSprite2d_DrawRect(s2, &gold);
+    G.CSprite2d_DrawRect(s3, &gold);
+}
+
 static void draw_overlay(void)
 {
     if (mpn_status() == MPN_OFF)
@@ -783,6 +805,14 @@ static void draw_overlay(void)
             continue;
         const mpn_remote_t *m = &mpn_remote[id];
         snprintf(line, sizeof line, "%s (%d)", m->nick, id);
+        if (m->role == MP_ROLE_OWNER) {
+            font_color(rgba(255, 200, 40, 255));        /* server owner: gold + crown */
+            draw_crown(out.x, out.y - H * 0.006f, H * 0.022f);
+        } else if (m->role == MP_ROLE_ADMIN) {
+            font_color(rgba(255, 80, 80, 255));         /* admins: red */
+        } else {
+            font_color(rgba(255, 255, 255, 255));
+        }
         draw_text(out.x, out.y, line);
         float bw = W * 0.045f, bh = H * 0.007f, bx = out.x - bw / 2;
         float by = out.y + H / 448.f * g_text_scale * 9.5f;
@@ -812,6 +842,85 @@ static void draw_overlay(void)
 static void (*orig_CGame_Process)(void);
 static void (*orig_CHud_Draw)(void);
 static void (*orig_CTheScripts_Process)(void);
+static void (*orig_CMenuManager_Process)(void *self);
+static void (*orig_CPad_UpdatePads)(void);
+
+/* ---- "straight into multiplayer": start a new game from the main menu ---- */
+static volatile int g_autostart;      /* armed by Java (online mode) */
+static int g_autostart_done;
+static uint64_t g_menu_since;
+
+static void hook_CMenuManager_Process(void *self)
+{
+    orig_CMenuManager_Process(self);
+    if (!g_autostart || g_autostart_done || g_game_running || !G.FrontEndMenuManager) {
+        g_menu_since = 0;
+        return;
+    }
+    /* CMenuManager::DoSettingsBeforeStartingAGame: strb wzr,[x9,#0x115] = m_bMenuActive */
+    if (!G.FrontEndMenuManager[OFF_MENU_ACTIVE]) {
+        g_menu_since = 0;
+        return;
+    }
+    uint64_t now = now_ms();
+    if (!g_menu_since)
+        g_menu_since = now;
+    if (now - g_menu_since < 1500)    /* let the main menu settle first */
+        return;
+    g_autostart_done = 1;
+    mp_log("autostart: starting a new game from the main menu");
+    STAGE("autostart");              /* a crash here disables autostart (Java) */
+    /* what "New game" in the main menu calls (ProcessButtonPresses) */
+    G.CMenuManager_DoSettingsBeforeStartingAGame(G.FrontEndMenuManager);
+}
+
+/* ---- modern camera: swipe to look, the player runs where the camera looks ---- */
+static volatile int g_cam_modern;
+static volatile int g_on_foot;         /* player ped exists and is not in a vehicle */
+static pthread_mutex_t g_look_mu = PTHREAD_MUTEX_INITIALIZER;
+static float g_look_dx, g_look_dy;
+static int g_mouse_cam_set;
+
+static void hook_CPad_UpdatePads(void)
+{
+    orig_CPad_UpdatePads();
+    if (!g_game_running || !G.CCamera_m_bUseMouse3rdPerson)
+        return;
+    if (!g_cam_modern) {
+        if (g_mouse_cam_set) {           /* switched off: back to the classic camera */
+            *G.CCamera_m_bUseMouse3rdPerson = 0;
+            g_mouse_cam_set = 0;
+        }
+        return;
+    }
+    if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE])
+        return;                          /* pause menu uses the pointer itself */
+    /* CCam::Using3rdPersonMouseCam: ldrb w8,[m_bUseMouse3rdPerson]; mode == FOLLOWPED */
+    *G.CCamera_m_bUseMouse3rdPerson = 1;
+    if (!g_mouse_cam_set && G.TheCamera) {
+        /* Process_FollowPedWithMouse: dBeta = -2.5 * x * [TheCamera+0x1a0] * fov/k,
+         * dAlpha = 4 * y * [TheCamera+0x1a4]; a touch-only build may leave them 0 */
+        float *acc = (float *)((uint8_t *)G.TheCamera + OFF_CAM_MOUSE_ACCEL);
+        if (!(acc[0] > 0.0001f && acc[0] < 0.1f))
+            acc[0] = 0.0025f;
+        if (!(acc[1] > 0.0001f && acc[1] < 0.1f))
+            acc[1] = 0.003f;
+        mp_log("modern camera on (mouse accel %.4f %.4f)", acc[0], acc[1]);
+    }
+    g_mouse_cam_set = 1;
+    float dx, dy;
+    pthread_mutex_lock(&g_look_mu);
+    dx = g_look_dx;
+    dy = g_look_dy;
+    g_look_dx = g_look_dy = 0;
+    pthread_mutex_unlock(&g_look_mu);
+    /* CCam::Process_FollowPedWithMouse: ldp s9,s8,[NewMouseControllerState,#8] (x, y).
+     * Always written: the touch screen also feeds a fake mouse, which must not
+     * turn the camera when the player only touches the stick or a button. */
+    float *ms = (float *)(G.CPad_NewMouseControllerState + 8);
+    ms[0] = dx;
+    ms[1] = dy;
+}
 
 static void hook_CTheScripts_Process(void)
 {
@@ -831,6 +940,8 @@ static void hook_CGame_Process(void)
     STAGE("game");
     orig_CGame_Process();
     mp_frame();
+    void *me = G.FindPlayerPed();
+    g_on_foot = me && !FLD(me, OFF_PED_INVEHICLE, uint8_t);
 }
 
 static void hook_CHud_Draw(void)
@@ -1000,6 +1111,55 @@ JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativeChatLines(JNIEnv *env, jclass
     return (*env)->NewStringUTF(env, out);
 }
 
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetAutostart(JNIEnv *env, jclass cls, jint on)
+{
+    (void)env;
+    (void)cls;
+    g_autostart = on;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetCamera(JNIEnv *env, jclass cls, jint modern)
+{
+    (void)env;
+    (void)cls;
+    g_cam_modern = modern;
+}
+
+/* 1 if a swipe should turn the camera now (on foot, in the game, not paused) */
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeLookActive(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return g_ok && g_cam_modern && g_game_running && g_on_foot && G.CCamera_m_bUseMouse3rdPerson &&
+           !(G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE]);
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeLook(JNIEnv *env, jclass cls, jfloat dx, jfloat dy)
+{
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&g_look_mu);
+    g_look_dx += dx;
+    g_look_dy += dy;
+    pthread_mutex_unlock(&g_look_mu);
+}
+
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeMarkerPrompt(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return rpcc_marker_prompt();
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeMarkerAction(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&g_tick_mu);
+    rpcc_marker_action();
+    pthread_mutex_unlock(&g_tick_mu);
+}
+
 JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeGameRunning(JNIEnv *env, jclass cls)
 {
     (void)env;
@@ -1057,6 +1217,13 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
         e |= got_hook("_ZN4CHud4DrawEv", (void *)hook_CHud_Draw, (void **)&orig_CHud_Draw);
         e |= got_hook("_ZN11CTheScripts7ProcessEv", (void *)hook_CTheScripts_Process,
                       (void **)&orig_CTheScripts_Process);
+        /* optional: the multiplayer works without them */
+        if (got_hook("_ZN12CMenuManager7ProcessEv", (void *)hook_CMenuManager_Process,
+                     (void **)&orig_CMenuManager_Process) != 0)
+            G.FrontEndMenuManager = NULL;
+        if (got_hook("_ZN4CPad10UpdatePadsEv", (void *)hook_CPad_UpdatePads,
+                     (void **)&orig_CPad_UpdatePads) != 0)
+            G.CCamera_m_bUseMouse3rdPerson = NULL;
         g_ok = e == 0;
         if (g_ok) {
             pthread_t th;

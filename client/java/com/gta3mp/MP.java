@@ -8,6 +8,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -36,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.3.1";
+    public static final String VERSION = "0.4.0";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -51,6 +52,12 @@ public final class MP {
     static native String nativePollUi();
     static native void nativeDialogResponse(int id, int button, int item, String text);
     static native String nativeChatLines();
+    static native int nativeMarkerPrompt();
+    static native void nativeMarkerAction();
+    static native void nativeSetAutostart(int on);
+    static native void nativeSetCamera(int modern);
+    static native int nativeLookActive();
+    static native void nativeLook(float dx, float dy);
 
     static TextView chatView, gameText;
     static Button menuButton;
@@ -163,6 +170,11 @@ public final class MP {
         File cf = crashFile();
         String crash = cf.exists() ? readFile(cf) : null;
         if (crash != null) {
+            if (crash.indexOf("stage: autostart") >= 0) {
+                prefs().edit().putInt("autostart", 0).commit();
+                crash = "Автовход в онлайн отключён (вылет при старте новой игры). Включить снова: "
+                    + "долгое нажатие на «Чат» → Управление.\n\n" + crash;
+            }
             File old = new File(filesDir(), "gta3mp_crash_prev.txt");
             old.delete();
             cf.renameTo(old);
@@ -202,23 +214,25 @@ public final class MP {
         // Online mode remembered from last time: connect right away, without a dialog.
         // Free roam is armed before "New game", so the story intro never starts.
         final SharedPreferences p = prefs();
+        applyControls();
         final boolean auto = p.getInt("online", 0) == 1 && p.getString("host", "").length() > 0;
         if (auto) {
             goOnline(p.getString("host", ""), p.getInt("port", 7777), p.getString("nick", ""),
                     p.getInt("spawn", 1));
             toast("GTA3MP: онлайн, сервер " + p.getString("host", "") + ":" + p.getInt("port", 7777)
-                    + ". Начните новую игру или загрузите сохранение. Настройки — долгое нажатие на «Чат».");
+                    + (autostartOn() ? ". Вход в мир начнётся сам." : ". Начните новую игру.")
+                    + " Настройки — долгое нажатие на «Чат».");
         }
-        // No modal dialog while the game is loading (focus changes during loading are
-        // risky): the first-time connect dialog appears once the player is in the world.
-        // Long-press on "Чат" opens it at any time.
+        // First start: the connect panel appears over the main menu (before any story
+        // intro); "Играть онлайн" then starts the game by itself. Long-press on "Чат"
+        // opens it at any time.
         ui.postDelayed(new Runnable() {
             boolean asked = auto;
             public void run() {
                 try {
                     ensureChatButton();
                     ensureOverlay();
-                    if (!asked && nativeGameRunning() != 0) {
+                    if (!asked) {
                         asked = true;
                         showConnectDialog();
                     }
@@ -247,7 +261,7 @@ public final class MP {
             chatView.setMaxWidth((int) (Ui.screenW * 0.30f));
             act.addContentView(chatView, Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT,
-                (int) (Ui.screenW * 0.165f), (int) (Ui.screenH * 0.025f)));
+                (int) (Ui.screenW * 0.165f), Ui.dp(50)));     // below the Чат/Меню pills
             lastChat = "";
         }
         if (gameText == null || gameText.getParent() == null) {
@@ -268,6 +282,24 @@ public final class MP {
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL,
                 Ui.dp(60), Ui.dp(6)));
         }
+    }
+
+    static Button actionButton;
+
+    /** "Действие": houses, shops, gangs open only on this button, never by themselves */
+    static void updateActionButton() {
+        if (actionButton == null || actionButton.getParent() == null) {
+            actionButton = Ui.button("✋  Действие", true, new View.OnClickListener() {
+                public void onClick(View v) { nativeMarkerAction(); }
+            });
+            actionButton.setVisibility(View.GONE);
+            FrameLayout.LayoutParams lp = Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, 0);
+            lp.bottomMargin = Ui.dp(58);
+            act.addContentView(actionButton, lp);
+        }
+        boolean show = !dialogOpen && nativeGameRunning() != 0 && nativeMarkerPrompt() >= 0;
+        actionButton.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     static String esc(String s) {
@@ -294,7 +326,12 @@ public final class MP {
             gameText.setVisibility(View.GONE);
             gameTextUntil = 0;
         }
+        updateActionButton();
+        ensureLookZone();
         if (dialogOpen) return;           // one server dialog at a time
+        // server dialogs wait until the player is in the world (not over the menu,
+        // the loading screen or the intro)
+        if (nativeGameRunning() == 0) return;
         String ev = nativePollUi();
         if (ev == null) return;
         String[] f = ev.split("\u001f", -1);
@@ -406,10 +443,14 @@ public final class MP {
         final EditText port = panel.field("ПОРТ", String.valueOf(p.getInt("port", 7777)), "7777", Ui.NUMBER_INPUT);
         final EditText spawn = panel.field("ПОЯВЛЕНИЕ: 1 — БОЛЬНИЦА, 2 — ПОЛИЦИЯ",
             String.valueOf(p.getInt("spawn", 1)), "1", Ui.NUMBER_INPUT);
+        panel.button("Управление", false, new View.OnClickListener() {
+            public void onClick(View v) { panel.close(); showControlsDialog(); }
+        });
         panel.button("Одиночная игра", false, new View.OnClickListener() {
             public void onClick(View v) {
                 panel.close();
                 prefs().edit().putInt("online", 0).commit();
+                nativeSetAutostart(0);
                 nativeSetFreeroam(0);
                 nativeDisconnect();
             }
@@ -436,6 +477,111 @@ public final class MP {
     static void goOnline(String host, int port, String nick, int spawn) {
         nativeSetFreeroam(spawn);
         connect(host, port, nick);
+        // straight into the world: the main menu's "New game" is pressed for the player
+        if (autostartOn()) nativeSetAutostart(1);
+    }
+
+    static boolean autostartOn() { return prefs().getInt("autostart", 1) == 1; }
+
+    static void applyControls() {
+        SharedPreferences p = prefs();
+        nativeSetCamera(p.getInt("cam_modern", 1));
+    }
+
+    // ------------------------------------------------------------ controls
+    static final float[] SENS = {0.5f, 0.75f, 1f, 1.5f, 2f, 3f};
+
+    static void showControlsDialog() {
+        final SharedPreferences p = prefs();
+        final Ui.Panel panel = new Ui.Panel("Управление");
+        final boolean modern = p.getInt("cam_modern", 1) == 1;
+        final float sens = p.getFloat("cam_sens", 1f);
+        final boolean inv = p.getInt("cam_invert", 0) == 1;
+        final boolean autos = autostartOn();
+        panel.message("Современная камера: проведите пальцем по правой половине экрана, чтобы осмотреться; "
+            + "персонаж бежит туда, куда смотрит камера, и стреляет по прицелу без автонаводки.");
+        panel.row("📷  Камера\t" + (modern ? "современная" : "классическая"), new View.OnClickListener() {
+            public void onClick(View v) {
+                p.edit().putInt("cam_modern", modern ? 0 : 1).commit();
+                applyControls();
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        panel.row("🎚  Чувствительность\t" + sens + "x", new View.OnClickListener() {
+            public void onClick(View v) {
+                int i = 0;
+                while (i < SENS.length && SENS[i] <= sens + 0.01f) i++;
+                p.edit().putFloat("cam_sens", SENS[i % SENS.length]).commit();
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        panel.row("↕  Инверсия по вертикали\t" + (inv ? "вкл" : "выкл"), new View.OnClickListener() {
+            public void onClick(View v) {
+                p.edit().putInt("cam_invert", inv ? 0 : 1).commit();
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        panel.row("🚀  Сразу в онлайн при запуске\t" + (autos ? "вкл" : "выкл"), new View.OnClickListener() {
+            public void onClick(View v) {
+                p.edit().putInt("autostart", autos ? 0 : 1).commit();
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        panel.button("Готово", true, new View.OnClickListener() {
+            public void onClick(View v) { panel.close(); }
+        });
+        panel.show();
+    }
+
+    static View lookZone;
+    static int lookPointer = -1;
+    static float lookX, lookY;
+
+    /** swipe area over the free middle-right part of the screen (camera look) */
+    static void ensureLookZone() {
+        if (lookZone != null && lookZone.getParent() != null) return;
+        lookZone = new View(act);
+        lookZone.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent e) {
+                try { return lookTouch(e); } catch (Throwable t) { return false; }
+            }
+        });
+        int w = (int) (Ui.screenW * 0.42f), h = (int) (Ui.screenH * 0.52f);
+        act.addContentView(lookZone, Ui.at(w, h, Gravity.TOP | Gravity.LEFT,
+            (int) (Ui.screenW * 0.38f), (int) (Ui.screenH * 0.14f)));
+    }
+
+    static boolean lookTouch(MotionEvent e) {
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) {
+            // in a car, in menus or with the classic camera the touch goes to the game
+            if (nativeLookActive() == 0) return false;
+            lookPointer = e.getPointerId(0);
+            lookX = e.getX(0);
+            lookY = e.getY(0);
+            return true;
+        }
+        if (lookPointer < 0) return false;
+        int idx = e.findPointerIndex(lookPointer);
+        if (a == MotionEvent.ACTION_MOVE && idx >= 0) {
+            float x = e.getX(idx), y = e.getY(idx);
+            float dx = (x - lookX) / Ui.density, dy = (y - lookY) / Ui.density;
+            lookX = x;
+            lookY = y;
+            SharedPreferences p = prefs();
+            float k = p.getFloat("cam_sens", 1f);
+            float inv = p.getInt("cam_invert", 0) == 1 ? -1f : 1f;
+            // mouse units: ~180 degrees per 300 dp horizontally, ~90 degrees vertically
+            nativeLook(dx * 1.7f * k, dy * 0.5f * k * inv);
+        } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL
+                || (a == MotionEvent.ACTION_POINTER_UP && e.getPointerId(e.getActionIndex()) == lookPointer)) {
+            lookPointer = -1;
+        }
+        return true;
     }
 
     static void connect(final String host, final int port, final String nick) {

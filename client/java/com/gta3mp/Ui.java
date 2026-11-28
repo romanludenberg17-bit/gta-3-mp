@@ -248,10 +248,8 @@ final class Ui {
                 scroll.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollMax));
             act.addContentView(backdrop, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
-            if (focus != null) {
-                final View f = focus;
-                f.postDelayed(new Runnable() { public void run() { keyboard(f, true); } }, 150);
-            }
+            // no automatic keyboard: it covered the game (and the intro could not be
+            // skipped); the keyboard opens when the player taps a field
         }
 
         void close() {

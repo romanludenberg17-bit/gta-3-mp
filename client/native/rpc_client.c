@@ -24,9 +24,11 @@ typedef struct {
     int     ground_known;       /* z was given or found */
     int     blip;               /* radar handle or -1 */
     int     inside;
+    int     sent;               /* MARKER_IN was sent (global markers: via the action button) */
 } marker_t;
 
 static marker_t g_m[MAX_MARKERS];
+static int      g_prompt = -1;       /* global marker the player stands in (action button) */
 static int      g_blips_dirty;
 
 static int      g_money_set;
@@ -235,6 +237,9 @@ void rpcc_on_session(int started)
     g_spawn_ped = NULL;
     g_skin_want = -1;
     g_ui_n = 0;
+    g_prompt = -1;
+    for (int i = 0; i < MAX_MARKERS; i++)
+        g_m[i].sent = 0;
 }
 
 void rpcc_world_reset(void)
@@ -243,7 +248,9 @@ void rpcc_world_reset(void)
     for (int i = 0; i < MAX_MARKERS; i++) {
         g_m[i].blip = -1;
         g_m[i].inside = 0;
+        g_m[i].sent = 0;
     }
+    g_prompt = -1;
     g_blips_dirty = 1;
 }
 
@@ -311,6 +318,8 @@ static void update_blips(const float *me)
 
 static void check_markers(const float *me)
 {
+    int best = -1;
+    float best_d2 = 0;
     for (int i = 0; i < MAX_MARKERS; i++) {
         marker_t *m = &g_m[i];
         if (!m->used)
@@ -329,10 +338,38 @@ static void check_markers(const float *me)
         }
         float r = m->radius > 0.5f ? m->radius : 1.5f;
         int in = d2 < r * r && (!m->ground_known || fabsf(m->z - me[2]) < 3.0f);
+        if (in && i < 400 && (best < 0 || d2 < best_d2)) {
+            best = i;
+            best_d2 = d2;
+        }
         if (in != m->inside) {
             m->inside = in;
-            send_marker(in ? RPC_C_MARKER_IN : RPC_C_MARKER_OUT, i);
+            if (in && i >= 400) {
+                /* personal markers (job, GPS, house interior) trigger by walking in */
+                send_marker(RPC_C_MARKER_IN, i);
+                m->sent = 1;
+            } else if (!in && m->sent) {
+                send_marker(RPC_C_MARKER_OUT, i);
+                m->sent = 0;
+            }
         }
+    }
+    g_prompt = best;
+}
+
+int rpcc_marker_prompt(void)
+{
+    return g_prompt;
+}
+
+void rpcc_marker_action(void)
+{
+    /* houses, shops, gang HQs open only when the player presses "Действие":
+     * no dialogs popping up while driving or walking past */
+    int i = g_prompt;
+    if (i >= 0 && i < MAX_MARKERS && g_m[i].used && g_m[i].inside) {
+        send_marker(RPC_C_MARKER_IN, i);
+        g_m[i].sent = 1;
     }
 }
 

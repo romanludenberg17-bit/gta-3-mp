@@ -124,6 +124,19 @@ static int run_bot(int idx, int port)
     FAIL("timeout: status=%s chatted=%d chat_count=%d", mpn_status_text(), chatted, mpn_chat_count);
 }
 
+static pid_t start_server(const char *bin, const char *port)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        if (!freopen("/dev/null", "r", stdin)) _exit(126);
+        if (!freopen("/dev/null", "w", stdout)) _exit(126);
+        execl(bin, bin, "-p", port, "-n", "TestServer", (char *)NULL);
+        _exit(127);
+    }
+    sleep_ms(300);
+    return p;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -159,6 +172,46 @@ int main(int argc, char **argv)
     }
     kill(srv, SIGTERM);
     waitpid(srv, NULL, 0);
+
+    /* reconnect: the server dies (PC restarted, router dropped the mapping) and
+     * comes back; the client must find it again by itself, with a fresh socket */
+    if (ok) {
+        srv = start_server(argv[1], ports);
+        mp_state me;
+        memset(&me, 0, sizeof me);
+        int r = mpn_configure("127.0.0.1", port, "Rejoin", 0);
+        uint64_t t0 = now_ms();
+        while (mpn_status() != MPN_CONNECTED && now_ms() - t0 < 3000) {
+            mpn_tick(now_ms(), &me);
+            sleep_ms(10);
+        }
+        int first = mpn_status() == MPN_CONNECTED;
+        kill(srv, SIGKILL);
+        waitpid(srv, NULL, 0);
+        t0 = now_ms();
+        while (mpn_status() != MPN_LOST && now_ms() - t0 < GTA3MP_TIMEOUT_MS + 3000) {
+            mpn_tick(now_ms(), &me);
+            sleep_ms(10);
+        }
+        int lost = mpn_status() == MPN_LOST;
+        for (int i = 0; i < 500; i++) {            /* 5 s without a server: new sockets */
+            mpn_tick(now_ms(), &me);
+            sleep_ms(10);
+        }
+        srv = start_server(argv[1], ports);
+        t0 = now_ms();
+        while (mpn_status() != MPN_CONNECTED && now_ms() - t0 < 8000) {
+            mpn_tick(now_ms(), &me);
+            sleep_ms(10);
+        }
+        int back = mpn_status() == MPN_CONNECTED;
+        printf("reconnect: configure=%d first=%d lost=%d back=%d\n", r, first, lost, back);
+        ok = r == 0 && first && lost && back;
+        mpn_disconnect();
+        mpn_tick(now_ms(), NULL);
+        kill(srv, SIGTERM);
+        waitpid(srv, NULL, 0);
+    }
     printf(ok ? "test_net: PASS\n" : "test_net: FAIL\n");
     return ok ? 0 : 1;
 }

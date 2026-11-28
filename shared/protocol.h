@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 #define GTA3MP_PROTO_MAGIC    0x4D33u      /* "3M" */
-#define GTA3MP_PROTO_VERSION  3
+#define GTA3MP_PROTO_VERSION  4
 #define GTA3MP_DEFAULT_PORT   7777
 #define GTA3MP_MAX_PLAYERS    32
 #define GTA3MP_NICK_LEN       24           /* including NUL */
@@ -161,8 +161,11 @@ typedef struct {
 typedef struct {
     uint8_t  id;
     uint16_t model;
+    uint8_t  role;       /* MP_ROLE_* (nametag colour / crown) */
     char     nick[GTA3MP_NICK_LEN];
 } mp_roster_entry;
+
+enum { MP_ROLE_PLAYER = 0, MP_ROLE_ADMIN = 1, MP_ROLE_OWNER = 2 };
 
 typedef struct {
     mp_hdr   h;
@@ -200,7 +203,7 @@ typedef struct {
 _Static_assert(sizeof(mp_hdr) == 3, "mp_hdr");
 _Static_assert(sizeof(mp_state) == 40, "mp_state");
 _Static_assert(sizeof(pkt_c_join) == 3 + 4 + GTA3MP_NICK_LEN + 4, "pkt_c_join");
-_Static_assert(sizeof(mp_roster_entry) == 3 + GTA3MP_NICK_LEN, "roster entry");
+_Static_assert(sizeof(mp_roster_entry) == 4 + GTA3MP_NICK_LEN, "roster entry");
 
 #define ROSTER_PKT_SIZE(n) (sizeof(mp_hdr) + 1 + (n) * sizeof(mp_roster_entry))
 #define REL_PKT_SIZE(len)  (sizeof(mp_hdr) + 4 + 2 + (len))

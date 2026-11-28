@@ -8,6 +8,8 @@
  *   SetPlayerHealth(id, health, armour)     SetPlayerSpawn(id, x, y, z, heading)
  *   SetPlayerWanted(id, level)              GameText(id, text, ms, style)  (id -1 = all)
  *   SetPlayerSkin(id, skin)                 GetPlayerSkin(id) -> skin id (shared/skins.h)
+ *   SetPlayerRole(id, role)  (0 player, 1 admin = red nick, 2 owner = gold nick + crown)
+ *   SetPlayerWorld(id, world) GetPlayerWorld(id)  (players see each other only in the same world)
  *   CreateMarker(id, x, y, z, radius, color, sprite, flags)   DestroyMarker(id)   (0..399, everyone)
  *   SetPlayerMarker(playerid, id, x, y, z, radius, color, sprite, flags)  (400..511, one player)
  *   RemovePlayerMarker(playerid, id)        (z <= -99: the client finds the ground)
@@ -188,6 +190,24 @@ static int l_GetPlayerSkin(lua_State *l)
     return 1;
 }
 
+static int l_SetPlayerRole(lua_State *l)
+{
+    srv_set_role(pid(l, 1), (int)luaL_checkinteger(l, 2));
+    return 0;
+}
+
+static int l_SetPlayerWorld(lua_State *l)
+{
+    srv_set_world(pid(l, 1), (int)luaL_checkinteger(l, 2));
+    return 0;
+}
+
+static int l_GetPlayerWorld(lua_State *l)
+{
+    lua_pushinteger(l, srv_world(pid(l, 1)));
+    return 1;
+}
+
 static int l_GameText(lua_State *l)
 {
     rpc_w w;
@@ -350,6 +370,9 @@ static const luaL_Reg NATIVES[] = {
     {"SetPlayerWanted", l_SetPlayerWanted},
     {"GameText", l_GameText},
     {"SetPlayerSkin", l_SetPlayerSkin},
+    {"SetPlayerRole", l_SetPlayerRole},
+    {"SetPlayerWorld", l_SetPlayerWorld},
+    {"GetPlayerWorld", l_GetPlayerWorld},
     {"GetPlayerSkin", l_GetPlayerSkin},
     {"CreateMarker", l_CreateMarker},
     {"DestroyMarker", l_DestroyMarker},

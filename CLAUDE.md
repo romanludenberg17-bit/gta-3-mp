@@ -3,7 +3,8 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.3.1** (RP game mode in Lua, skins shop, custom overlay UI, 3D markers).
+UDP server. Current version **0.4.0** (RP game mode in Lua, skins shop, house interiors, roles, custom overlay UI,
+3D markers, autostart into online, swipe camera).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -93,6 +94,27 @@ AOSP testkey into `tools/cache/` (git-ignored).
 17. **UI** (`client/java/com/gta3mp/Ui.java`): no Android dialogs (they steal focus and pause
    the game) — overlay panels on the content view; server list rows support "left\tright".
    RPC payload max 1400 bytes: split long lists into categories.
+
+18. **Markers & action button (0.4.0)**: global markers (< 400: houses, shops, gangs) never send
+   MARKER_IN by walking in; `rpcc_marker_prompt()` exposes the one the player stands in and Java
+   shows "Действие" → `nativeMarkerAction()`. Personal markers (>= 400: job, GPS, interior
+   exit/menu) stay automatic. Server dialogs are shown only while `nativeGameRunning()`;
+   `Ui.Panel.show()` never opens the keyboard by itself (it blocked skipping the intro).
+19. **Roles**: roster `role` (MP_ROLE_OWNER = gold nick + DrawRect crown, ADMIN = red). The RP
+   mode makes `CFG.owner` ("rommy") the owner; admins come from the console/data.
+20. **Autostart** (optional GOT hook `CMenuManager::Process`): when Java arms it (online mode,
+   pref `autostart`), the game is not running yet and `FrontEndMenuManager+0x115` (m_bMenuActive)
+   has been set for 1.5 s, it calls `DoSettingsBeforeStartingAGame(&FrontEndMenuManager)` once
+   (what "New game" does). Stage "autostart" in a crash report turns the pref off.
+21. **Modern camera** (optional GOT hook `CPad::UpdatePads`): sets `CCamera::m_bUseMouse3rdPerson`
+   (the mobile game clears it at start: ControlMethod 1) and ALWAYS overwrites
+   `CPad::NewMouseControllerState` x/y (+8/+0xc) with our swipe deltas (the touch screen feeds a
+   fake mouse too). Sanitises TheCamera+0x1a0/+0x1a4 mouse accel. Java swipe zone
+   (middle-right, `nativeLookActive()` decides: on foot, in game, not paused; otherwise the touch
+   falls through to the game).
+22. **Reconnect**: LOST keeps sending JOIN; with no packet on the socket for 4 s a fresh socket
+   is opened (new NAT mapping); DENY_BAD_NICK after a successful session is transient (the old
+   session is still on the server for a few seconds).
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

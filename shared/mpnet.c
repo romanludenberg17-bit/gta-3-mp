@@ -43,6 +43,8 @@ static int      g_leave_pending;
 static uint64_t g_last_rx, g_next_join, g_next_sync;
 static uint32_t g_sync_seq;
 static uint32_t g_session;
+static int      g_ever_connected;      /* this configuration has been connected before */
+static uint64_t g_sock_opened, g_rx_since_open;
 static rel_chan g_rel;                 /* out: under g_mu; in (expected): ticking thread */
 
 #define LOG(...) do { if (mpn_log) mpn_log(__VA_ARGS__); } while (0)
@@ -206,6 +208,7 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
     if (h->magic != GTA3MP_PROTO_MAGIC)
         return;
     g_last_rx = now;
+    g_rx_since_open++;
     if (mpn_rx_count++ == 0)
         LOG("first packet from the server received (type %d)", h->type);
 
@@ -219,6 +222,7 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
             memcpy(mpn_server_name, w->server_name, sizeof mpn_server_name);
             mpn_server_name[sizeof mpn_server_name - 1] = 0;
             g_status = MPN_CONNECTED;
+            g_ever_connected = 1;
             LOG("connected to '%s' as id %d", mpn_server_name, mpn_my_id);
             if (mpn_session_cb)
                 mpn_session_cb(1);
@@ -226,8 +230,14 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
         break;
     }
     case PKT_S_DENY:
-        if (n >= sizeof(pkt_s_deny) && g_status == MPN_CONNECTING) {
-            mpn_deny_reason = ((const pkt_s_deny *)buf)->reason;
+        if (n >= sizeof(pkt_s_deny) && (g_status == MPN_CONNECTING || g_status == MPN_LOST)) {
+            int reason = ((const pkt_s_deny *)buf)->reason;
+            if (reason == DENY_BAD_NICK && g_ever_connected) {
+                /* our old session (old address) is still on the server: it is
+                 * released after a few quiet seconds, keep trying */
+                break;
+            }
+            mpn_deny_reason = reason;
             g_status = MPN_DENIED;
             LOG("join denied, reason %d", mpn_deny_reason);
         }
@@ -259,6 +269,7 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
             memcpy(p->nick, e->nick, GTA3MP_NICK_LEN);
             p->nick[GTA3MP_NICK_LEN - 1] = 0;
             p->model = e->model;
+            p->role = e->role;
         }
         for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
             if (!present[i] && mpn_remote[i].used)
@@ -336,6 +347,9 @@ void mpn_tick(uint64_t now, const mp_state *local)
         reset_session();
         mpn_tx_count = mpn_rx_count = 0;
         g_session = new_session_id();
+        g_ever_connected = 0;
+        g_sock_opened = now;
+        g_rx_since_open = 0;
         if (open_sock() == 0) {
             g_status = MPN_CONNECTING;
             g_next_join = 0;
@@ -345,6 +359,12 @@ void mpn_tick(uint64_t now, const mp_state *local)
             g_status = MPN_OFF;
             LOG("socket() failed: %d", errno);
         }
+    }
+    if (g_sock < 0 && (g_status == MPN_LOST || g_status == MPN_CONNECTING) &&
+        now - g_sock_opened > 2000) {
+        g_sock_opened = now;                 /* no network a moment ago: try again */
+        if (open_sock() == 0)
+            g_next_join = 0;
     }
     if (g_sock < 0)
         return;
@@ -363,6 +383,8 @@ void mpn_tick(uint64_t now, const mp_state *local)
     if (g_status == MPN_CONNECTED && now - g_last_rx > GTA3MP_TIMEOUT_MS) {
         LOG("connection lost");
         g_status = MPN_LOST;
+        g_sock_opened = now;
+        g_rx_since_open = 0;
         reset_session();
         g_session = new_session_id();     /* the server must start a fresh session */
     }
@@ -381,6 +403,14 @@ void mpn_tick(uint64_t now, const mp_state *local)
         }
         if (g_status == MPN_LOST && now - g_last_rx <= GTA3MP_TIMEOUT_MS)
             g_status = MPN_CONNECTING;
+        /* nothing comes back on this socket: the network or the NAT mapping
+         * changed (Wi-Fi <-> mobile, phone sleep). A fresh socket = a fresh mapping. */
+        if (g_ever_connected && !g_rx_since_open && now - g_sock_opened > 4000) {
+            LOG("no answer on the current socket, opening a new one");
+            g_sock_opened = now;
+            if (open_sock() == 0)
+                g_next_join = 0;
+        }
         return;
     }
 
