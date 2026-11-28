@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.1.0** (on-foot sync + chat).
+UDP server. Current version **0.1.1** (on-foot sync + chat; Windows server package).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -11,8 +11,9 @@ UDP server. Current version **0.1.0** (on-foot sync + chat).
 
 ## 2. Build & test
 ```bash
-python3 build.py path/to/GTA-III-v1.9.apk   # output/GTA3MP-v<ver>.apk + output/gta3mp-server
-python3 tests/run_tests.py                 # test_net, test_bot, test_client (ASan/UBSan)
+python3 build.py path/to/GTA-III-v1.9.apk   # output/GTA3MP-v<ver>.apk, gta3mp-server,
+                                           # GTA3MP-Server-Windows-v<ver>.zip (needs mingw-w64)
+python3 tests/run_tests.py                 # test_net, test_bot, test_client (ASan/UBSan), test_upnp
 ```
 Tools: Java 17+, openssl, gcc, Android NDK r27c (`/opt/ndk/android-ndk-r27c`, `$ANDROID_NDK_HOME`,
 or `tools/fetch_tools.py --ndk`). `tools/fetch_tools.py` fetches smali/baksmali/d8/apksig and the
@@ -42,6 +43,10 @@ AOSP testkey into `tools/cache/` (git-ignored).
    `_Static_assert`s pin the struct sizes. Server and client must be rebuilt together.
 8. Java is compiled against hand-written stubs in `client/stubs` (exact framework signatures,
    never packaged) and dexed with d8 into `classes2.dex`.
+9. **Server portability**: `server/platform.h` (POSIX + Winsock), `server/upnp.c` (SSDP/SOAP IGD,
+   env `GTA3MP_UPNP_LOCATION`/`GTA3MP_PUBLIC_IP_URL` overrides for tests). Windows launcher
+   `.bat`/`README.txt` in `server/windows/` are UTF-8 with CRLF and start with `chcp 65001`.
+   wine does not run in the cloud container, so the .exe is only cross-compiled there.
 
 ## 4. Diagnostics
 Client log: `<getExternalFilesDir>/gta3mp.log` (= `Android/data/com.rockstar.gta3/files/`) and

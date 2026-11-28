@@ -3,6 +3,8 @@
   test_net     - server + 3 bots through shared/mpnet.c
   test_bot     - server -bot mode (single-phone testing)
   test_client  - client glue (client/native/main.c) against a fake game
+  test_upnp    - server -upnp against a fake router
+  (with --windows: the same network tests against gta3mp-server.exe under wine)
 """
 import os
 import subprocess
@@ -24,7 +26,7 @@ def main():
     o = lambda n: os.path.join(B, n)
     san = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-g', '-O1']
     sh('gcc', '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-o', o('gta3mp-server'),
-       t('server/gta3mp_server.c'), '-lm')
+       t('server/gta3mp_server.c'), t('server/upnp.c'), '-lm', '-lpthread')
     sh('gcc', *san, '-Wall', '-Wextra', '-std=c11', '-o', o('test_bot'), t('tests/test_bot.c'),
        t('shared/mpnet.c'), '-lpthread', '-lm')
     sh('gcc', *san, '-Wall', '-Wextra', '-std=c11', '-o', o('test_net'), t('tests/test_net.c'),
@@ -42,9 +44,21 @@ def main():
     ok = True
     for cmd in ([o('test_net'), o('gta3mp-server')],
                 [o('test_bot'), o('gta3mp-server')],
-                [o('test_client'), o('gta3mp-server'), o('libfake_r1.so')]):
+                [o('test_client'), o('gta3mp-server'), o('libfake_r1.so')],
+                [sys.executable, t('tests/test_upnp.py'), o('gta3mp-server')]):
         print('==', os.path.basename(cmd[0]))
         ok &= subprocess.run(cmd).returncode == 0
+    if '--windows' in sys.argv:
+        sh('x86_64-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-static',
+           '-o', o('gta3mp-server.exe'), t('server/gta3mp_server.c'), t('server/upnp.c'), '-lws2_32')
+        wrap = o('gta3mp-server-wine.sh')
+        with open(wrap, 'w') as f:
+            f.write('#!/bin/sh\nexec wine64 "%s" "$@" 2>/dev/null\n' % o('gta3mp-server.exe'))
+        os.chmod(wrap, 0o755)
+        for cmd in ([o('test_net'), wrap], [o('test_bot'), wrap],
+                    [sys.executable, t('tests/test_upnp.py'), wrap]):
+            print('== (windows)', os.path.basename(cmd[-2] if cmd[0] == sys.executable else cmd[0]))
+            ok &= subprocess.run(cmd).returncode == 0
     print('ALL TESTS PASSED' if ok else 'TESTS FAILED')
     sys.exit(0 if ok else 1)
 

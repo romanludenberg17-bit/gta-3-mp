@@ -28,7 +28,7 @@ import java.net.InetAddress;
  *   GTA3.onCreate  -> MP.onCreate(this)            (before return)
  */
 public final class MP {
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.1.1";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);

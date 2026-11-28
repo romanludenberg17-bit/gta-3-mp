@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.1.0'
+VERSION_NAME = '0.1.1'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
@@ -112,6 +112,24 @@ def build_java():
     return os.path.join(dex, 'classes.dex')
 
 
+def build_windows_server(srv_src):
+    """output/GTA3MP-Server-Windows-v<ver>.zip: gta3mp-server.exe + .bat launchers."""
+    mingw = shutil.which('x86_64-w64-mingw32-gcc')
+    if not mingw:
+        print('  (x86_64-w64-mingw32-gcc not found: skipping the Windows server)')
+        return
+    exe = os.path.join(BUILD, 'gta3mp-server.exe')
+    run(mingw, '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-static', '-s', '-o', exe,
+        *srv_src, '-lws2_32')
+    zpath = os.path.join(OUT, f'GTA3MP-Server-Windows-v{VERSION_NAME}.zip')
+    wdir = os.path.join(ROOT, 'server/windows')
+    with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.write(exe, 'GTA3MP-Server/gta3mp-server.exe')
+        for f in sorted(os.listdir(wdir)):
+            z.write(os.path.join(wdir, f), 'GTA3MP-Server/' + f)
+    print(f'  {zpath}')
+
+
 def main():
     if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
         sys.exit(__doc__)
@@ -182,8 +200,10 @@ def main():
     assert libs == ['libc.so', 'libdl.so', 'liblog.so', 'libm.so'], libs
 
     print('-- building server')
+    srv_src = [os.path.join(ROOT, 'server/gta3mp_server.c'), os.path.join(ROOT, 'server/upnp.c')]
     run('cc', '-O2', '-Wall', '-Wextra', '-std=c11', '-static', '-o', os.path.join(OUT, 'gta3mp-server'),
-        os.path.join(ROOT, 'server/gta3mp_server.c'), '-lm')
+        *srv_src, '-lm', '-lpthread')
+    build_windows_server(srv_src)
 
     print(f'\nOK: {out_apk} ({os.path.getsize(out_apk) // 1024} KiB)')
 

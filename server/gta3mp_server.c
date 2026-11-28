@@ -1,8 +1,10 @@
 /*
  * GTA3MP dedicated server.
  *
- *   cc -O2 -o gta3mp-server server/gta3mp_server.c
- *   ./gta3mp-server [-p port] [-n "Server name"] [-m max_players]
+ *   cc -O2 -o gta3mp-server server/gta3mp_server.c server/upnp.c -lm -lpthread
+ *   x86_64-w64-mingw32-gcc -O2 -static -o gta3mp-server.exe server/gta3mp_server.c \
+ *       server/upnp.c -lws2_32
+ *   ./gta3mp-server [-p port] [-n "Server name"] [-m max_players] [-bot] [-upnp] [-noip]
  *
  * Single-threaded UDP relay: accepts JOIN, relays SYNC to all other players,
  * broadcasts the roster every second, delivers chat reliably, times out
@@ -11,21 +13,23 @@
  *
  * -bot adds a test player "TestBot" that runs in a circle around the first
  * real player, so the client can be tested with a single phone.
+ * -upnp opens the port on the router (UPnP IGD) and closes it on exit.
+ * -noip skips the public IP lookup (http://api.ipify.org).
  */
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
-#include <arpa/inet.h>
+#endif
+#include "platform.h"
+#include "upnp.h"
+
 #include <errno.h>
 #include <math.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 #include "../shared/protocol.h"
 
@@ -63,16 +67,9 @@ typedef struct {
 
 static client_t g_cl[GTA3MP_MAX_PLAYERS];
 static int g_max = GTA3MP_MAX_PLAYERS;
-static int g_sock = -1;
+static sock_t g_sock = SOCK_INVALID;
 static char g_name[32] = "GTA3MP Server";
 static volatile sig_atomic_t g_quit;
-
-static uint64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
 
 static void logf_(const char *fmt, ...)
 {
@@ -97,7 +94,7 @@ static void send_to(const struct sockaddr_in *a, const void *p, size_t n)
 {
     if (a->sin_port == 0)
         return;                    /* bot slot */
-    sendto(g_sock, p, n, 0, (const struct sockaddr *)a, sizeof *a);
+    sendto(g_sock, (const char *)p, (int)n, 0, (const struct sockaddr *)a, sizeof *a);
 }
 
 static int find_client(const struct sockaddr_in *a)
@@ -458,9 +455,69 @@ static void on_signal(int s)
     g_quit = 1;
 }
 
+#ifdef _WIN32
+/* closing the console window / Ctrl+C: let the main loop clean up (UPnP) */
+static BOOL WINAPI on_console_event(DWORD ev)
+{
+    (void)ev;
+    g_quit = 1;
+    Sleep(3000);
+    return TRUE;
+}
+#endif
+
+static upnp_t g_upnp;
+
+static void print_banner(int port, int use_upnp, int ask_ip)
+{
+    char lan[46], pub[46] = "", err[160] = "";
+    net_lan_ip(lan, sizeof lan);
+    int upnp_ok = 0;
+    if (use_upnp) {
+        logf_("UPnP: opening UDP port %d on the router...", port);
+        upnp_ok = upnp_open_port(&g_upnp, port, "GTA3MP Server", err, sizeof err) == 0;
+    }
+    if (ask_ip)
+        net_public_ip(pub, sizeof pub);
+    if (!pub[0] && g_upnp.external_ip[0])
+        snprintf(pub, sizeof pub, "%s", g_upnp.external_ip);
+
+    printf("\n==============================================================\n");
+    printf("  Сервер GTA3MP \"%s\" запущен (UDP порт %d)\n\n", g_name, port);
+    printf("  Игрокам в той же Wi-Fi/сети:  IP %s   порт %d\n", lan[0] ? lan : "?", port);
+    if (pub[0])
+        printf("  Игрокам из интернета:         IP %s   порт %d\n", pub, port);
+    printf("\n");
+    if (use_upnp) {
+        if (upnp_ok) {
+            printf("  UPnP: порт %d открыт на роутере (для %s)\n", port, g_upnp.local_ip);
+            if (g_upnp.external_ip[0] && net_ip_is_private(g_upnp.external_ip))
+                printf("  ! Внешний адрес роутера %s серый (CGNAT): провайдер не даёт\n"
+                       "    белый IP, из интернета к вам НЕ подключатся.\n"
+                       "    Используйте playit.gg (см. README.txt).\n",
+                       g_upnp.external_ip);
+            else if (pub[0] && g_upnp.external_ip[0] && strcmp(pub, g_upnp.external_ip) != 0)
+                printf("  ! Адрес роутера %s не совпадает с внешним %s:\n"
+                       "    перед роутером ещё один NAT, из интернета, скорее всего,\n"
+                       "    НЕ подключатся. Используйте playit.gg (см. README.txt).\n",
+                       g_upnp.external_ip, pub);
+            else
+                printf("  Друзья из интернета подключаются по адресу из строки выше.\n");
+        } else {
+            printf("  UPnP не сработал: %s\n"
+                   "  -> В вашей Wi-Fi играть можно. Для игроков из интернета пробросьте\n"
+                   "     UDP %d на %s в настройках роутера или используйте playit.gg.\n",
+                   err, port, lan[0] ? lan : "этот ПК");
+        }
+    }
+    printf("\n  Консоль: текст = сообщение в чат, /list - игроки, /kick <id>, /quit\n");
+    printf("==============================================================\n\n");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
-    int port = GTA3MP_DEFAULT_PORT, want_bot = 0;
+    int port = GTA3MP_DEFAULT_PORT, want_bot = 0, use_upnp = 0, ask_ip = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc)
             port = atoi(argv[++i]);
@@ -472,17 +529,33 @@ int main(int argc, char **argv)
                 g_max = GTA3MP_MAX_PLAYERS;
         } else if (!strcmp(argv[i], "-bot")) {
             want_bot = 1;
+        } else if (!strcmp(argv[i], "-upnp")) {
+            use_upnp = 1;
+        } else if (!strcmp(argv[i], "-noip")) {
+            ask_ip = 0;
         } else {
-            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot] [-upnp] [-noip]\n",
+                    argv[0]);
             return 1;
         }
     }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(on_console_event, TRUE);
+#endif
+    if (net_init() != 0) {
+        fprintf(stderr, "network init failed\n");
+        return 1;
+    }
+    if (port <= 0 || port > 65535) {
+        fprintf(stderr, "bad port\n");
+        return 1;
+    }
 
     g_sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (g_sock < 0) {
+    if (g_sock == SOCK_INVALID) {
         perror("socket");
         return 1;
     }
@@ -490,41 +563,35 @@ int main(int argc, char **argv)
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port = htons((uint16_t)port);
-    if (bind(g_sock, (struct sockaddr *)&a, sizeof a) < 0) {
-        perror("bind");
+    if (bind(g_sock, (struct sockaddr *)&a, sizeof a) != 0) {
+        fprintf(stderr, "cannot bind UDP port %d (already in use? another server running?)\n", port);
         return 1;
     }
+    sock_nonblock(g_sock);
     logf_("GTA3MP server '%s' listening on UDP %d (protocol v%d, max %d players)", g_name, port,
           GTA3MP_PROTO_VERSION, g_max);
 
+    print_banner(port, use_upnp, ask_ip);
     if (want_bot)
         bot_start();
-    int console = isatty(0);
+    console_start();
     uint64_t next_roster = now_ms() + GTA3MP_ROSTER_MS;
     while (!g_quit) {
-        struct pollfd pf[2] = {{g_sock, POLLIN, 0}, {0, POLLIN, 0}};
-        int r = poll(pf, console ? 2 : 1, 20);
-        if (r < 0 && errno != EINTR)
-            break;
-        if (r > 0 && (pf[0].revents & POLLIN)) {
+        int r = sock_wait(g_sock, 20);
+        if (r > 0) {
             uint8_t buf[2048];
-            for (;;) {
+            for (int k = 0; k < 1024; k++) {
                 struct sockaddr_in from;
-                socklen_t fl = sizeof from;
-                ssize_t n = recvfrom(g_sock, buf, sizeof buf, MSG_DONTWAIT,
-                                     (struct sockaddr *)&from, &fl);
+                socklen_t_ fl = sizeof from;
+                int n = (int)recvfrom(g_sock, (char *)buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
                 if (n <= 0)
                     break;
                 handle_packet(&from, buf, (size_t)n);
             }
         }
-        if (console && r > 0 && (pf[1].revents & POLLIN)) {
-            char line[256];
-            if (fgets(line, sizeof line, stdin))
-                console_line(line);
-            else
-                console = 0;
-        }
+        char line[256];
+        if (console_poll(line, sizeof line))
+            console_line(line);
         uint64_t t = now_ms();
         for (int i = 0; i < g_max; i++)
             if (g_cl[i].used && !g_cl[i].is_bot && t - g_cl[i].last_seen > GTA3MP_TIMEOUT_MS)
@@ -539,6 +606,10 @@ int main(int argc, char **argv)
     for (int i = 0; i < g_max; i++)
         if (g_cl[i].used && !g_cl[i].is_bot)
             kick_client(i, "Server shutting down");
+    if (g_upnp.mapped_port) {
+        upnp_close_port(&g_upnp);
+        logf_("UPnP: port mapping removed");
+    }
     logf_("server stopped");
     return 0;
 }
