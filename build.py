@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.5.4'
+VERSION_NAME = '0.5.5'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')

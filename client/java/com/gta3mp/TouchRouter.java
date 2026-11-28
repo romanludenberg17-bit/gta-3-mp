@@ -52,12 +52,18 @@ final class TouchRouter implements InvocationHandler {
         }
     }
 
-    static boolean inZone(float x, float y) {
-        return x > Ui.screenW * 0.36f && x < Ui.screenW * 0.80f
-            && y > Ui.screenH * 0.13f && y < Ui.screenH * 0.66f;
+    /** where a dragged finger may become the camera finger: everything except the
+     * stick (left, lower part) and the bottom-right corner (gas/brake/sprint) */
+    static boolean lookArea(float x, float y) {
+        float w = Ui.screenW, h = Ui.screenH;
+        if (x < w * 0.40f && (y > h * 0.45f || x < w * 0.12f)) return false;
+        if (x > w * 0.70f && y > h * 0.64f) return false;
+        return y > h * 0.10f;                    // not over the top bar (pills, HUD)
     }
 
     private int aim = -1;                        // finger holding the 🎯 button
+    private int cand = -1;                       // finger the game got, may become the look finger
+    private float cx0, cy0;
 
     private boolean route(MotionEvent e) {
         int a = e.getActionMasked();
@@ -70,12 +76,31 @@ final class TouchRouter implements InvocationHandler {
                 MP.setAim(true);
                 return true;                     // the game never sees this finger
             }
-            if (look < 0 && inZone(x, y) && MP.lookAllowed()) {
-                look = pid;
-                lx = x;
-                ly = y;
-                return true;
+            if (look < 0 && cand < 0 && lookArea(x, y) && MP.lookAllowed()) {
+                cand = pid;                      // the game gets it; a drag makes it ours
+                cx0 = x;
+                cy0 = y;
             }
+        }
+        if (cand >= 0 && look < 0 && a == MotionEvent.ACTION_MOVE) {
+            int ci = e.findPointerIndex(cand);
+            if (ci >= 0) {
+                float dx = e.getX(ci) - cx0, dy = e.getY(ci) - cy0;
+                float thr = Ui.dp(28);
+                if (dx * dx + dy * dy > thr * thr) {
+                    // a swipe: the game lets go of this finger, the camera takes it
+                    releaseForGame(e, ci);
+                    look = cand;
+                    cand = -1;
+                    lx = e.getX(ci);
+                    ly = e.getY(ci);
+                    return true;
+                }
+            }
+        }
+        if ((a == MotionEvent.ACTION_POINTER_UP || a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL)
+                && (pid == cand || a == MotionEvent.ACTION_CANCEL)) {
+            cand = -1;
         }
         if (look < 0 && aim < 0) return orig.dispatchTouchEvent(e);
         if (look >= 0 && e.findPointerIndex(look) < 0) look = -1;      // lost track
@@ -101,6 +126,36 @@ final class TouchRouter implements InvocationHandler {
             return orig.dispatchTouchEvent(f);
         } finally {
             f.recycle();
+        }
+    }
+
+    /** tell the game the finger at index `ci` was lifted (before it becomes ours) */
+    private void releaseForGame(MotionEvent e, int ci) {
+        int n = e.getPointerCount(), m = 0;
+        for (int i = 0; i < n; i++) if (!ours(e.getPointerId(i))) m++;   // what the game knows
+        MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[m];
+        MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[m];
+        int idx = -1;
+        for (int i = 0, k = 0; i < n; i++) {
+            if (ours(e.getPointerId(i))) continue;
+            pp[k] = new MotionEvent.PointerProperties();
+            pc[k] = new MotionEvent.PointerCoords();
+            e.getPointerProperties(i, pp[k]);
+            e.getPointerCoords(i, pc[k]);
+            if (i == ci) idx = k;
+            k++;
+        }
+        if (idx < 0 || m == 0) return;
+        // the only finger: CANCEL (an UP would "click" an overlay button it started on)
+        int action = m == 1 ? MotionEvent.ACTION_CANCEL
+            : MotionEvent.ACTION_POINTER_UP | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        MotionEvent up = MotionEvent.obtain(e.getDownTime(), e.getEventTime(), action, m, pp, pc,
+            e.getMetaState(), e.getButtonState(), e.getXPrecision(), e.getYPrecision(), e.getDeviceId(),
+            e.getEdgeFlags(), e.getSource(), e.getFlags());
+        try {
+            orig.dispatchTouchEvent(up);
+        } finally {
+            up.recycle();
         }
     }
 
