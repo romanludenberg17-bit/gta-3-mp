@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.1.2** (on-foot sync + chat; Windows server package; crash reporter).
+UDP server. Current version **0.1.3** (on-foot sync + chat; Windows server package; crash reporter).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -52,7 +52,10 @@ AOSP testkey into `tools/cache/` (git-ignored).
 ## 4. Diagnostics
 Crashes: `client/native/crash.c` (signals) and `MP.installCrashHandler` (Java) write
 `<files>/gta3mp_crash.txt` with signal, pc/lr as lib+offset and the last `STAGE()`; the next start
-shows it and offers safe mode (`gta3mp_safemode` file → JNI_OnLoad installs no hooks). While the
+shows it (immediately) and offers safe mode (`gta3mp_safemode` file → JNI_OnLoad installs no hooks).
+A pending (unshown) crash report also forces safe mode for that run (`nativeIsSafeMode()==2`), so a
+crash loop always ends in a run that can show the report. Public copies of the crash report and
+the log go to `/storage/emulated/0/Download/` (Android/data is hidden from file managers). While the
 client is offline (MPN_OFF) `mp_frame`/overlay do not touch the game at all.
 Client log: `<getExternalFilesDir>/gta3mp.log` (= `Android/data/com.rockstar.gta3/files/`) and
 logcat tag `GTA3MP`. Server logs joins/leaves/chat to stdout. `gta3mp-server -bot` adds a

@@ -44,6 +44,7 @@ game_fns G;
 /* ------------------------------------------------------------------------ */
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_logf;
+static FILE *g_logf2;           /* public copy in Download/ */
 
 static void mp_log(const char *fmt, ...)
 {
@@ -62,6 +63,10 @@ static void mp_log(const char *fmt, ...)
         fprintf(g_logf, "%02d:%02d:%02d.%03ld %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec,
                 ts.tv_nsec / 1000000, buf);
         fflush(g_logf);
+    }
+    if (g_logf2) {
+        fprintf(g_logf2, "%s\n", buf);
+        fflush(g_logf2);
     }
     pthread_mutex_unlock(&g_log_mu);
 }
@@ -586,6 +591,11 @@ static void (*orig_CHud_Draw)(void);
 
 static void hook_CGame_Process(void)
 {
+    static int first = 1;
+    if (first) {
+        first = 0;
+        mp_log("first CGame::Process (game loop running)");
+    }
     STAGE("game");
     orig_CGame_Process();
     mp_frame();
@@ -593,6 +603,11 @@ static void hook_CGame_Process(void)
 
 static void hook_CHud_Draw(void)
 {
+    static int first = 1;
+    if (first) {
+        first = 0;
+        mp_log("first CHud::Draw");
+    }
     orig_CHud_Draw();
     pthread_mutex_lock(&g_tick_mu);
     draw_overlay();
@@ -714,12 +729,19 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
     crash_init(dir);
     snprintf(path, sizeof path, "%s/gta3mp.log", dir);
     g_logf = fopen(path, "w");
+    g_logf2 = fopen("/storage/emulated/0/Download/gta3mp.log", "w");
     mpn_log = mp_log;
     mp_log("GTA3MP %s loading (dir %s)", GTA3MP_VERSION, dir);
     snprintf(path, sizeof path, "%s/gta3mp_safemode", dir);
-    if (access(path, F_OK) == 0) {
-        g_safe_mode = 1;
-        mp_log("safe mode: %s exists, no hooks installed", path);
+    char crashed[320];
+    snprintf(crashed, sizeof crashed, "%s/gta3mp_crash.txt", dir);
+    if (access(path, F_OK) == 0 || access(crashed, F_OK) == 0) {
+        /* user-selected safe mode, or the previous run crashed and its report
+         * has not been shown yet: start without hooks so the game can come up
+         * and show the report (if it still crashes, the game itself crashes) */
+        g_safe_mode = access(path, F_OK) == 0 ? 1 : 2;
+        mp_log("safe mode (%s): no hooks installed",
+               g_safe_mode == 1 ? "selected by user" : "previous run crashed");
         STAGE("game");
         return JNI_VERSION_1_6;
     }

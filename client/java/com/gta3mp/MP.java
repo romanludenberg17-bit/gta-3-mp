@@ -36,7 +36,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.1.2";
+    public static final String VERSION = "0.1.3";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -94,15 +94,24 @@ public final class MP {
                                 + " (API " + android.os.Build.VERSION.SDK_INT + ")");
                         e.printStackTrace(pw);
                         pw.flush();
+                        byte[] data = sw.toString().getBytes("UTF-8");
                         File f = crashFile();
                         f.getParentFile().mkdirs();
-                        FileOutputStream o = new FileOutputStream(f);
-                        o.write(sw.toString().getBytes("UTF-8"));
-                        o.close();
+                        writeQuietly(f, data);
+                        writeQuietly(new File(android.os.Environment.getExternalStorageDirectory(),
+                                "Download/gta3mp_crash.txt"), data);
                     } catch (Throwable ignored) { }
                     if (prev != null) prev.uncaughtException(th, e);
                 }
             });
+        } catch (Throwable ignored) { }
+    }
+
+    static void writeQuietly(File f, byte[] data) {
+        try {
+            FileOutputStream o = new FileOutputStream(f);
+            o.write(data);
+            o.close();
         } catch (Throwable ignored) { }
     }
 
@@ -127,11 +136,12 @@ public final class MP {
                 nativeInit(dir.getAbsolutePath());
                 nativeSetTextScale(prefs().getFloat("text_scale", 1.0f));
             }
+            // a pending crash report is shown at once (the game may die again quickly)
             ui.postDelayed(new Runnable() {
                 public void run() {
                     try { startUi(); } catch (Throwable t) { }
                 }
-            }, 2500);
+            }, crashFile().exists() ? 0 : 2500);
         } catch (Throwable t) {
             // never break the game because of the multiplayer layer
         }
@@ -155,7 +165,11 @@ public final class MP {
             toast("GTA3MP: библиотека не загрузилась: " + nativeError);
             return;
         }
-        if (nativeIsSafeMode() != 0) {
+        if (nativeIsSafeMode() == 2) {
+            toast("GTA3MP: этот запуск без мультиплеера (после вылета). Перезапустите игру, чтобы включить его.");
+            return;
+        }
+        if (nativeIsSafeMode() == 1) {
             new AlertDialog.Builder(act)
                 .setTitle("GTA3MP — безопасный режим")
                 .setMessage("Мультиплеер отключён (хуки не установлены). Игра работает как оригинал.")
@@ -184,7 +198,8 @@ public final class MP {
         tv.setTextSize(11);
         tv.setPadding(30, 20, 30, 20);
         new AlertDialog.Builder(act)
-            .setTitle("GTA3MP: прошлый запуск завершился вылетом")
+            .setTitle("GTA3MP: прошлый запуск завершился вылетом. Этот запуск — без мультиплеера; "
+                    + "если игра снова вылетит, значит падает сама игра (копия: Download/gta3mp_crash.txt)")
             .setView(tv)
             .setCancelable(false)
             .setPositiveButton("Безопасный режим", new DialogInterface.OnClickListener() {

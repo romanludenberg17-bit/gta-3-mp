@@ -21,11 +21,14 @@
 volatile const char *g_stage = "start";
 
 static char g_path[512];
+/* public copy the user can open with a file manager (Android/data is hidden on 11+) */
+static const char *PUBLIC_PATH = "/storage/emulated/0/Download/gta3mp_crash.txt";
+static int g_fds[2];
 static struct sigaction g_old[32];
 static const int SIGS[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
 static volatile int g_in_handler;
 
-static void wr(int fd, const char *s)
+static void wr1(int fd, const char *s)
 {
     size_t n = strlen(s);
     while (n) {
@@ -35,6 +38,15 @@ static void wr(int fd, const char *s)
         s += k;
         n -= (size_t)k;
     }
+}
+
+/* write to every open report file */
+static void wr(int unused, const char *s)
+{
+    (void)unused;
+    for (int i = 0; i < 2; i++)
+        if (g_fds[i] >= 0)
+            wr1(g_fds[i], s);
 }
 
 static void wr_addr(int fd, const char *label, uintptr_t a)
@@ -61,8 +73,10 @@ static void handler(int sig, siginfo_t *si, void *uc_)
 {
     if (!g_in_handler && g_path[0]) {
         g_in_handler = 1;
-        int fd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
+        g_fds[0] = open(g_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        g_fds[1] = open(PUBLIC_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fd = 0;
+        if (g_fds[0] >= 0 || g_fds[1] >= 0) {
             char line[256];
             snprintf(line, sizeof line,
                      "GTA3MP %s native crash\nsignal %d (%s) code %d\nfault addr 0x%lx\nstage: %s\n",
@@ -92,7 +106,9 @@ static void handler(int sig, siginfo_t *si, void *uc_)
 #else
             (void)uc_;
 #endif
-            close(fd);
+            for (int i = 0; i < 2; i++)
+                if (g_fds[i] >= 0)
+                    close(g_fds[i]);
         }
     }
     /* chain to the previous handler (normally debuggerd) */
