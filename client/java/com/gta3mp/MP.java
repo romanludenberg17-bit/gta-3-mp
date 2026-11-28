@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.5.2";
+    public static final String VERSION = "0.5.3";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -69,6 +69,9 @@ public final class MP {
     static native int nativeMyRole();
     static native int nativePauseMenu();
     static native void nativeResume();
+    static native int nativeCrosshair();
+    static native int nativeAimButton();
+    static native void nativeSetAim(int on);
 
     static TextView chatView, gameText;
     static Button menuButton;
@@ -269,6 +272,13 @@ public final class MP {
             public void run() {
                 try { uiTick(); } catch (Throwable t) { }
                 ui.postDelayed(this, 250);
+            }
+        }, 2000);
+        ui.postDelayed(new Runnable() {
+            public void run() {
+                // crosshair + aim button follow the game quickly (aiming on/off, weapon switch)
+                try { if (act != null && !act.isFinishing()) crosshairTick(); } catch (Throwable t) { }
+                ui.postDelayed(this, 60);
             }
         }, 2000);
     }
@@ -878,12 +888,70 @@ public final class MP {
         return !dialogOpen && pauseMenu == null && dealerBar == null && nativeLookActive() != 0;
     }
 
+    // ---------------------------------------------------------- crosshair + aim button
+    static View[] cross;
+    static Button aimButton;
+    static int aimL, aimT, aimR, aimB;          // its rectangle on the screen (TouchRouter)
+    static volatile boolean aimVisible;
+
+    static boolean aimHit(float x, float y) {
+        return aimVisible && x >= aimL && x <= aimR && y >= aimT && y <= aimB;
+    }
+
+    static void setAim(boolean on) {
+        nativeSetAim(on ? 1 : 0);
+        final boolean o = on;
+        if (aimButton != null) ui.post(new Runnable() {
+            public void run() { aimButton.setAlpha(o ? 1f : 0.75f); }
+        });
+    }
+
+    static void crosshairTick() {
+        if (cross == null || cross[0].getParent() == null) {
+            cross = new View[5];
+            for (int i = 0; i < 5; i++) {
+                cross[i] = new View(act);
+                cross[i].setBackgroundColor(i == 4 ? 0xFFF2B705 : 0xE6FFFFFF);
+                cross[i].setVisibility(View.GONE);
+                act.addContentView(cross[i], Ui.at(1, 1, Gravity.TOP | Gravity.LEFT, 0, 0));
+            }
+        }
+        int pos = dialogOpen || pauseMenu != null ? -1 : nativeCrosshair();
+        for (int i = 0; i < 5; i++) cross[i].setVisibility(pos < 0 ? View.GONE : View.VISIBLE);
+        if (pos >= 0) {
+            int cx = (int) ((pos >> 16) / 10000f * Ui.screenW), cy = (int) ((pos & 0xFFFF) / 10000f * Ui.screenH);
+            int t = Math.max(2, Ui.dp(2)), len = Ui.dp(9), gap = Ui.dp(5);
+            int[][] r = {{cx - gap - len, cy - t / 2, len, t}, {cx + gap, cy - t / 2, len, t},
+                         {cx - t / 2, cy - gap - len, t, len}, {cx - t / 2, cy + gap, t, len},
+                         {cx - t, cy - t, t * 2, t * 2}};
+            for (int i = 0; i < 5; i++)
+                cross[i].setLayoutParams(Ui.at(r[i][2], r[i][3], Gravity.TOP | Gravity.LEFT, r[i][0], r[i][1]));
+        }
+        // 🎯: hold to aim a gun without firing (right side, above the fire button)
+        if (aimButton == null || aimButton.getParent() == null) {
+            aimButton = Ui.floating("🎯", null);
+            aimButton.setTextSize(22);
+            aimButton.setAlpha(0.75f);
+            int size = Ui.dp(64);
+            aimL = (int) (Ui.screenW * 0.80f);
+            aimT = (int) (Ui.screenH * 0.24f);
+            aimR = aimL + size;
+            aimB = aimT + size;
+            act.addContentView(aimButton, Ui.at(size, size, Gravity.TOP | Gravity.LEFT, aimL, aimT));
+        }
+        boolean show = !dialogOpen && pauseMenu == null && nativeAimButton() != 0;
+        aimVisible = show;
+        aimButton.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) nativeSetAim(0);
+    }
+
     static void lookDelta(float pxX, float pxY) {
         float dx = pxX / Ui.density, dy = pxY / Ui.density;
         SharedPreferences p = prefs();
         float k = p.getFloat("cam_sens", 1f);
         float sx = p.getInt("cam_invert_x", 0) == 1 ? -1f : 1f;
-        float sy = p.getInt("cam_invert", 0) == 1 ? -1f : 1f;
+        // on foot the vertical axis felt inverted in 0.5.2: finger up = look up now
+        float sy = p.getInt("cam_invert", 0) == 1 ? 1f : -1f;
         // mouse units: ~180 degrees per 300 dp horizontally, ~90 degrees vertically
         nativeLook(dx * 1.7f * k * sx, dy * 0.5f * k * sy);
     }

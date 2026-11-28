@@ -1712,7 +1712,8 @@ static float g_look_dx, g_look_dy;
 static int g_mouse_cam_set;
 
 static volatile float g_car_fov = 80.f;
-static float g_car_pitch;
+static float g_car_pitch;                /* -1 look up .. 1 look down */
+static uint64_t g_car_pitch_t;
 
 /* In a car (GTA SA style): a swipe swings the chase camera around the car; the
  * "string" camera then drifts back behind it by itself. FOV is wider and grows
@@ -1738,16 +1739,18 @@ static void car_camera(void *veh)
     float c[3], *src = (float *)(cam + OFF_CCAM_SOURCE);
     ent_get_pos(veh, c);
     float ox = src[0] - c[0], oy = src[1] - c[1];
-    float a = dx * 0.006f;              /* the 0.5.1 direction (felt right in the car) */
+    float a = -dx * 0.006f;
     float ca = cosf(a), sa = sinf(a);
     src[0] = c[0] + ox * ca - oy * sa;
     src[1] = c[1] + ox * sa + oy * ca;
-    g_car_pitch += dy * 0.02f;
-    if (g_car_pitch > 3.f)
-        g_car_pitch = 3.f;
+    /* vertical: applied to the final camera frame (the string camera resets its own
+     * height every frame); dy > 0 = look up. Returns to level by itself. */
+    g_car_pitch -= dy * 0.02f;
+    if (g_car_pitch > 1.f)
+        g_car_pitch = 1.f;
     if (g_car_pitch < -1.f)
         g_car_pitch = -1.f;
-    src[2] += dy * 0.02f;
+    g_car_pitch_t = now_ms();
 }
 
 /* ---- car view: the chase camera of the mobile port sits low and close, the car's
@@ -1755,6 +1758,18 @@ static void car_camera(void *veh)
  * RenderWare (CCamera::Process: RwMatrixUpdate + RwFrameUpdateObjects on the
  * RwCamera's frame) it is moved back and up and pitched down a little; the
  * FOV goes through CDraw::SetFOV. */
+static volatile int g_aim_hold;          /* the Java 🎯 button is held */
+static int (*orig_CPad_GetTarget)(void *pad);
+static volatile int g_aim_active;        /* on foot, gun in hand, 🎯 held: SA-style aiming */
+
+/* CPad::GetTarget (via PLT): the aim button counts as the target key (aim without firing) */
+static int hook_CPad_GetTarget(void *pad)
+{
+    if (g_aim_hold && g_cam_modern && !FLD(pad, OFF_PAD_DISABLE_CTL, uint8_t))
+        return 1;
+    return orig_CPad_GetTarget(pad);
+}
+
 static void *(*orig_RwFrameUpdateObjects)(void *frame);
 static void (*orig_CDraw_SetFOV)(float fov);
 static volatile int g_car_view;          /* the local player drives/rides, modern camera on */
@@ -1773,12 +1788,24 @@ static int car_view_active(void)
 
 static void *hook_RwFrameUpdateObjects(void *frame)
 {
-    if (frame && G.TheCamera && car_view_active()) {
+    if (frame && G.TheCamera && g_aim_active) {
+        void *rwcam = FLD(G.TheCamera, OFF_CAMERA_RWCAMERA, void *);
+        if (rwcam && FLD(rwcam, 8, void *) == frame) {
+            /* over the right shoulder, closer, like GTA SA aiming */
+            float *m = (float *)((uint8_t *)frame + RWFRAME_MODELLING);
+            float *right = m, *up = m + 4, *at = m + 8, *pos = m + 12;
+            for (int k = 0; k < 3; k++)
+                pos[k] += at[k] * 1.1f - right[k] * 0.55f + up[k] * 0.12f;
+        }
+    } else if (frame && G.TheCamera && car_view_active()) {
         void *rwcam = FLD(G.TheCamera, OFF_CAMERA_RWCAMERA, void *);
         if (rwcam && FLD(rwcam, 8, void *) == frame) {     /* RwObject.parent = the frame */
             float *m = (float *)((uint8_t *)frame + RWFRAME_MODELLING);
             float *up = m + 4, *at = m + 8, *pos = m + 12;
-            float back = 0.6f, lift = 0.45f, tilt = 0.07f;    /* 0.5.0 cut the car, 0.5.1 too far */
+            /* a bit lower and looking straighter than the game's chase camera */
+            if (now_ms() - g_car_pitch_t > 1500)
+                g_car_pitch *= 0.96f;
+            float back = 0.3f, lift = -0.3f + g_car_pitch * 0.9f, tilt = -0.05f + g_car_pitch * 0.3f;
             for (int k = 0; k < 3; k++)
                 pos[k] += -at[k] * back + up[k] * lift;
             /* pitch down: rotate at/up around right by `tilt` radians */
@@ -1797,6 +1824,8 @@ static void *hook_RwFrameUpdateObjects(void *frame)
 
 static void hook_CDraw_SetFOV(float fov)
 {
+    if (g_aim_active)
+        fov = 52.f;                       /* aiming zoom */
     if (car_view_active()) {
         float extra = g_car_speed * 20.f;
         fov = g_car_fov + (extra > 12.f ? 12.f : extra);
@@ -1811,17 +1840,34 @@ static void hook_CPad_UpdatePads(void)
         return;
     if (!g_cam_modern) {
         g_car_view = 0;
+        g_aim_active = 0;
         if (g_mouse_cam_set) {           /* switched off: back to the classic camera */
             *G.CCamera_m_bUseMouse3rdPerson = 0;
             g_mouse_cam_set = 0;
         }
         return;
     }
-    if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE])
+    if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE]) {
+        g_aim_active = 0;
         return;                          /* pause menu uses the pointer itself */
+    }
     void *me = G.FindPlayerPed();
     void *veh = me && FLD(me, OFF_PED_INVEHICLE, uint8_t) ? FLD(me, OFF_PED_VEHICLE, void *) : NULL;
     g_car_view = veh != NULL;
+    {
+        int8_t slot = me ? FLD(me, OFF_PED_CURWEAPON, int8_t) : -1;
+        g_aim_active = !veh && me && g_aim_hold && slot >= 2 && slot <= 11;
+        uint8_t *cam = g_aim_active ? active_cam() : NULL;
+        if (cam) {
+            /* the player turns with the camera while aiming (strafe-like) */
+            const float *f = (const float *)(cam + OFF_CCAM_FRONT);
+            if (f[0] != 0 || f[1] != 0) {
+                float yaw = atan2f(-f[0], f[1]);
+                FLD(me, OFF_PED_ROT_CUR, float) = yaw;
+                FLD(me, OFF_PED_ROT_DEST, float) = yaw;
+            }
+        }
+    }
     if (veh) {
         const float *v = (const float *)((uint8_t *)veh + OFF_PHYS_MOVESPEED);
         g_car_speed = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -1881,7 +1927,50 @@ static void hook_CGame_Process(void)
 /* Free-aim crosshair for fists/melee (the game draws one only for guns). Same
  * spot the 3rd-person aim uses: TheCamera m_f3rdPersonCHairMultX/Y right after the
  * mouse accel (CCamera::Find3rdPersonCamTargetVector: ldr s1,[x21,#0x1a8]). */
-static void draw_melee_crosshair(void)
+/* where the crosshair goes (x, y in 1/10000 of the screen), or -1 for none. Drawn by
+ * Java: rectangles drawn from the CHud::Draw hook did not show up on the device */
+static int crosshair_pos(void)
+{
+    if (!g_ok || !g_cam_modern || !g_on_foot || !g_game_running || !G.TheCamera)
+        return -1;
+    if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE])
+        return -1;
+    if (G.CCutsceneMgr_ms_running && *G.CCutsceneMgr_ms_running)
+        return -1;
+    void *me = G.FindPlayerPed();
+    if (!me)
+        return -1;
+    int8_t slot = FLD(me, OFF_PED_CURWEAPON, int8_t);
+    if (slot > 1 && !g_aim_hold)
+        return -1;                       /* guns: the game shows its own while firing */
+    int ps = FLD(me, OFF_PED_STATE, int);
+    if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD)
+        return -1;
+    const float *mult = (const float *)((uint8_t *)G.TheCamera + OFF_CAM_CHAIR_MULT);
+    float mx = mult[0] > 0.2f && mult[0] < 0.8f ? mult[0] : 0.53f;
+    float my = mult[1] > 0.2f && mult[1] < 0.8f ? mult[1] : 0.40f;
+    if (g_aim_active) {
+        /* the shot follows the game camera's ray (FOV 70: Process_FollowPedWithMouse);
+         * we render with FOV 52, so the same ray lands further from the centre */
+        float k = tanf(35.f * 3.14159265f / 180.f) / tanf(26.f * 3.14159265f / 180.f);
+        mx = 0.5f + (mx - 0.5f) * k;
+        my = 0.5f + (my - 0.5f) * k;
+    }
+    return ((int)(mx * 10000) << 16) | (int)(my * 10000);
+}
+
+static int gun_in_hand(void)
+{
+    if (!g_ok || !g_cam_modern || !g_on_foot || !g_game_running)
+        return 0;
+    void *me = G.FindPlayerPed();
+    if (!me)
+        return 0;
+    int8_t slot = FLD(me, OFF_PED_CURWEAPON, int8_t);
+    return slot >= 2 && slot <= 11;          /* every gun and throwable, not melee */
+}
+
+static __attribute__((unused)) void draw_melee_crosshair(void)
 {
     if (!g_cam_modern || !g_on_foot || !G.TheCamera || !G.CSprite2d_DrawRect)
         return;
@@ -1925,9 +2014,7 @@ static void hook_CHud_Draw(void)
         mp_log("first CHud::Draw");
     }
     orig_CHud_Draw();
-    STAGE("crosshair");
-    draw_melee_crosshair();
-    STAGE("game");
+
     pthread_mutex_lock(&g_tick_mu);
     draw_overlay();
     pthread_mutex_unlock(&g_tick_mu);
@@ -2127,6 +2214,27 @@ JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetCarFov(JNIEnv *env, jclass cl
     g_car_fov = fov < 60.f ? 60.f : fov > 110.f ? 110.f : fov;
 }
 
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeCrosshair(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return crosshair_pos();
+}
+
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeAimButton(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return gun_in_hand();
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetAim(JNIEnv *env, jclass cls, jint on)
+{
+    (void)env;
+    (void)cls;
+    g_aim_hold = on;
+}
+
 /* 1 = the game's pause menu is open over a running game (Java shows its own menu) */
 JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativePauseMenu(JNIEnv *env, jclass cls)
 {
@@ -2291,6 +2399,8 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
                      (void **)&orig_RwFrameUpdateObjects) != 0 ||
             got_hook("_ZN5CDraw6SetFOVEf", (void *)hook_CDraw_SetFOV, (void **)&orig_CDraw_SetFOV) != 0)
             mp_log("car view hooks not installed");
+        if (got_hook("_ZN4CPad9GetTargetEv", (void *)hook_CPad_GetTarget, (void **)&orig_CPad_GetTarget) != 0)
+            mp_log("aim button hook not installed");
         if (got_hook("_ZN4CPad10UpdatePadsEv", (void *)hook_CPad_UpdatePads,
                      (void **)&orig_CPad_UpdatePads) != 0)
             G.CCamera_m_bUseMouse3rdPerson = NULL;

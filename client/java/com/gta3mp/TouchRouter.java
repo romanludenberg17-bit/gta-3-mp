@@ -57,35 +57,45 @@ final class TouchRouter implements InvocationHandler {
             && y > Ui.screenH * 0.13f && y < Ui.screenH * 0.66f;
     }
 
+    private int aim = -1;                        // finger holding the 🎯 button
+
     private boolean route(MotionEvent e) {
         int a = e.getActionMasked();
         int ai = e.getActionIndex();
         int pid = e.getPointerId(ai);
-        if ((a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) && look < 0
-                && inZone(e.getX(ai), e.getY(ai)) && MP.lookAllowed()) {
-            look = pid;
-            lx = e.getX(ai);
-            ly = e.getY(ai);
-            return true;                         // the game never sees this finger
+        if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) {
+            float x = e.getX(ai), y = e.getY(ai);
+            if (aim < 0 && MP.aimHit(x, y)) {
+                aim = pid;
+                MP.setAim(true);
+                return true;                     // the game never sees this finger
+            }
+            if (look < 0 && inZone(x, y) && MP.lookAllowed()) {
+                look = pid;
+                lx = x;
+                ly = y;
+                return true;
+            }
         }
-        if (look < 0) return orig.dispatchTouchEvent(e);
-        int li = e.findPointerIndex(look);
-        if (li < 0) {                            // lost track (cancelled gesture)
-            look = -1;
-            return orig.dispatchTouchEvent(e);
-        }
-        if (a == MotionEvent.ACTION_MOVE) {
+        if (look < 0 && aim < 0) return orig.dispatchTouchEvent(e);
+        if (look >= 0 && e.findPointerIndex(look) < 0) look = -1;      // lost track
+        if (aim >= 0 && e.findPointerIndex(aim) < 0) { aim = -1; MP.setAim(false); }
+        if (look >= 0 && a == MotionEvent.ACTION_MOVE) {
+            int li = e.findPointerIndex(look);
             float x = e.getX(li), y = e.getY(li);
             MP.lookDelta(x - lx, y - ly);
             lx = x;
             ly = y;
         }
-        if ((a == MotionEvent.ACTION_POINTER_UP || a == MotionEvent.ACTION_UP) && pid == look) {
-            look = -1;
-            return true;
+        if (a == MotionEvent.ACTION_POINTER_UP || a == MotionEvent.ACTION_UP) {
+            if (pid == look) { look = -1; return true; }
+            if (pid == aim) { aim = -1; MP.setAim(false); return true; }
         }
-        if (a == MotionEvent.ACTION_CANCEL) look = -1;
-        MotionEvent f = without(e, li, a, ai);
+        if (a == MotionEvent.ACTION_CANCEL) {
+            if (aim >= 0) MP.setAim(false);
+            look = aim = -1;
+        }
+        MotionEvent f = without(e, a, ai);
         if (f == null) return true;
         try {
             return orig.dispatchTouchEvent(f);
@@ -94,15 +104,19 @@ final class TouchRouter implements InvocationHandler {
         }
     }
 
-    /** the same event without pointer `skip` (actions renumbered for the rest) */
-    private static MotionEvent without(MotionEvent e, int skip, int a, int ai) {
-        int n = e.getPointerCount(), m = n - 1;
+    private boolean ours(int id) { return id == look || id == aim; }
+
+    /** the same event without our fingers (actions renumbered for the rest) */
+    private MotionEvent without(MotionEvent e, int a, int ai) {
+        int n = e.getPointerCount(), m = 0;
+        for (int i = 0; i < n; i++) if (!ours(e.getPointerId(i))) m++;
+        if (m == n) return MotionEvent.obtain(e);   /* none of ours in this event */
         if (m <= 0) return null;
         MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[m];
         MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[m];
         int newIndex = -1;
         for (int i = 0, k = 0; i < n; i++) {
-            if (i == skip) continue;
+            if (ours(e.getPointerId(i))) continue;
             pp[k] = new MotionEvent.PointerProperties();
             pc[k] = new MotionEvent.PointerCoords();
             e.getPointerProperties(i, pp[k]);
@@ -124,4 +138,5 @@ final class TouchRouter implements InvocationHandler {
             e.getButtonState(), e.getXPrecision(), e.getYPrecision(), e.getDeviceId(), e.getEdgeFlags(),
             e.getSource(), e.getFlags());
     }
+
 }

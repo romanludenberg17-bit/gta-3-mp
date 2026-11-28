@@ -22,6 +22,7 @@ public final class MotionEvent {
     public final int getSource() { throw new RuntimeException(); }
     public final int getFlags() { throw new RuntimeException(); }
     public final void recycle() { throw new RuntimeException(); }
+    public static MotionEvent obtain(MotionEvent other) { throw new RuntimeException(); }
     public static MotionEvent obtain(long downTime, long eventTime, int action, int pointerCount,
             PointerProperties[] props, PointerCoords[] coords, int metaState, int buttonState,
             float xPrecision, float yPrecision, int deviceId, int edgeFlags, int source, int flags) {
