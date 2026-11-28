@@ -174,6 +174,8 @@ static int game_resolve(void)
     RESOLVE(CSprite2d_DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
     RESOLVE(CStreaming_RequestSpecialModel, "_ZN10CStreaming19RequestSpecialModelEiPKci");
     RESOLVE(CStreaming_ms_aInfoForModel, "_ZN10CStreaming16ms_aInfoForModelE");
+    RESOLVE(CDirectory_FindItem, "_ZN10CDirectory8FindItemEPKcRjS2_");
+    RESOLVE(CStreaming_ms_pExtraObjectsDir, "_ZN10CStreaming19ms_pExtraObjectsDirE");
     RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
     g_ped_pool = dlsym(g_r1, "_ZN6CPools11ms_pPedPoolE");
     if (!g_ped_pool) {
@@ -349,7 +351,7 @@ static int skin_acquire(int skin, int *slot)
                 return MI_SPECIAL01 + i;
             }
         }
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 4 && special_dff_exists(k->dff); i++) {
             if (g_slot[i].refs == 0) {
                 G.CStreaming_RequestSpecialModel(MI_SPECIAL01 + i, k->dff, STREAMFLAGS_KEEP);
                 G.CStreaming_LoadAllRequestedModels(0);

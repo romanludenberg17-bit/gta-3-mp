@@ -14,6 +14,7 @@ end
 function OnPlayerCommand(id, cmd)
     if cmd == "/tp" then SetPlayerPos(id, 100, 200, 15, 90) end
     if cmd == "/hp" then SetPlayerHealth(id, 55, 40) end
+    if cmd == "/regular" then SetPlayerSkin(id, 1) end
     if cmd == "/myskin" then SendClientMessage(id, -1, "skin " .. tostring(GetPlayerSkin(id))) end
 end
 function OnPlayerDeath(id) SendClientMessage(id, -1, "you died") end

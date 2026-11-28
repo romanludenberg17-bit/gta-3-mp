@@ -147,6 +147,10 @@ typedef struct {
     /* skins: loads a dff by name into model slot `mi` (removes the old model first) */
     void   (*CStreaming_RequestSpecialModel)(int mi, const char *name, int flags);
     uint8_t *CStreaming_ms_aInfoForModel;       /* CStreamingInfo[], stride 0x20 */
+    /* RequestSpecialModel only knows dffs of the "extra objects" directory (special
+     * characters); regular peds are not there and an unknown name crashed CdStreamRead */
+    _Bool  (*CDirectory_FindItem)(void *dir, const char *name, uint32_t *pos, uint32_t *size);
+    void  **CStreaming_ms_pExtraObjectsDir;
 } game_fns;
 
 #define VSLOT_SETMODELINDEX   4
@@ -156,6 +160,14 @@ typedef struct {
 #define STREAMINFO_STRIDE     0x20 /* CStreaming::HasSpecialCharLoaded: add x8,x9,x8,lsl #5 */
 #define STREAMINFO_LOADSTATE  0x10 /* ... ldrb w8,[x8,#0x350] = (26*0x20) + 0x10; 1 = loaded */
 #define STREAMFLAGS_KEEP      3    /* DONT_REMOVE | SCRIPTOWNED */
+
+static inline int special_dff_exists(const char *name)
+{
+    extern game_fns G;
+    uint32_t pos, size;
+    void *dir = *G.CStreaming_ms_pExtraObjectsDir;
+    return dir && G.CDirectory_FindItem(dir, name, &pos, &size);
+}
 
 static inline int model_loaded(int mi)
 {

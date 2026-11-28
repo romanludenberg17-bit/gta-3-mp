@@ -127,9 +127,11 @@ static void f_override(const float *p, float h) { (void)p; (void)h; n_override++
 static int n_place, n_rect, n_special, n_setmodel, n_delrw;
 static char last_special[32];
 static uint8_t fake_streaminfo[100 * 0x20];
+static _Bool f_finditem(void *dir, const char *name, uint32_t *pos, uint32_t *size);
 static void f_special(int mi, const char *name, int flags)
 {
     (void)flags;
+    if (!f_finditem(NULL, name, &(uint32_t){0}, &(uint32_t){0})) { fprintf(stderr, "RequestSpecialModel(%s): not special!\n", name); abort(); }
     n_special++;
     if (mi == 0)                                 /* the local player's slot */
         snprintf(last_special, sizeof last_special, "%s", name);
@@ -139,6 +141,14 @@ static void f_reqmodel(int id, int fl) { (void)fl; fake_streaminfo[id * 0x20 + 0
 static void f_setmodel(void *p, unsigned mi) { (void)p; (void)mi; n_setmodel++; }
 static void f_delrw(void *p) { (void)p; n_delrw++; }
 static void *fake_player_vtbl[2 + PED_VTBL_SLOTS];
+static int fake_dir = 1;
+static void *fake_dir_ptr = &fake_dir;
+/* the special-objects directory knows special characters only (the 0.3.0 crash) */
+static _Bool f_finditem(void *dir, const char *name, uint32_t *pos, uint32_t *size)
+{
+    (void)dir; *pos = 1; *size = 1;
+    return strcmp(name, "male01") && strcmp(name, "criminal01") && strcmp(name, "nosuchdff");
+}
 static void f_place(uint32_t id, uint16_t type, float *pos, float size, uint8_t r, uint8_t g, uint8_t b,
                     uint8_t a, uint16_t per, float frac, short rot)
 {
@@ -232,6 +242,8 @@ static void setup_fake_game(void)
     G.CSprite2d_DrawRect = f_rect;
     G.CStreaming_RequestSpecialModel = f_special;
     G.CStreaming_ms_aInfoForModel = fake_streaminfo;
+    G.CDirectory_FindItem = f_finditem;
+    G.CStreaming_ms_pExtraObjectsDir = &fake_dir_ptr;
     G.CStreaming_RequestModel = f_reqmodel;
     fake_player_vtbl[2 + VSLOT_SETMODELINDEX] = (void *)f_setmodel;
     fake_player_vtbl[2 + VSLOT_DELETERWOBJECT] = (void *)f_delrw;
@@ -500,6 +512,9 @@ int main(int argc, char **argv)
             if (strstr(mpn_chat[k].text, "entered 5")) found = 1;
         CHECK(found);
         rpcc_dialog_response(7, 1, 1, "два");
+        mpn_send_chat("/regular");
+        run_frames(300);
+        CHECK(rpcc_local_skin() == 1 && n_setmodel == 2);   /* male01 by model index, no special load */
         mpn_send_chat("/myskin");
         mpn_send_chat("/tp");
         mpn_send_chat("/hp");
@@ -510,7 +525,7 @@ int main(int argc, char **argv)
         CHECK(found);
         found = 0;
         for (int k = 0; k < mpn_chat_count; k++)
-            if (strstr(mpn_chat[k].text, "skin 47")) found = 1;
+            if (strstr(mpn_chat[k].text, "skin 1")) found = 1;
         CHECK(found);                              /* SYNC carries the skin id */
         float p[3];
         ent_get_pos(local_ped, p);

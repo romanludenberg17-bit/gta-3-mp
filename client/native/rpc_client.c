@@ -81,6 +81,8 @@ void rpcc_dialog_response(int id, int button, int item, const char *text)
     mpn_send_rpc(w.buf, w.n);
 }
 
+#define mp_log_rpc(...) do { if (mpn_log) mpn_log(__VA_ARGS__); } while (0)
+
 static void send_simple(uint8_t rpc)
 {
     mpn_send_rpc(&rpc, 1);
@@ -360,26 +362,51 @@ int rpcc_local_skin(void)
     return g_skin_cur >= 0 ? g_skin_cur : 0;
 }
 
-/* what CPed::Undress + Dress do in the game: drop the clump, load the dff by
- * name into the player model slot, re-create the clump */
+/* what CPed::Undress + Dress do in the game, for the local player:
+ *  - regular ped skins: stream the model by index and switch the ped to it;
+ *  - special characters: load the dff by name into the player slot (MI_PLAYER),
+ *    only if the name exists in the special-objects directory. */
 static void apply_local_skin(void *ped, int id)
 {
-    const char *dff = MP_SKINS[id].dff;
+    const mp_skin *k = &MP_SKINS[id];
+    int mi;
+    STAGE("skin");
+    if (k->model >= 0) {
+        mi = k->model;
+        if (!model_loaded(mi)) {
+            G.CStreaming_RequestModel(mi, STREAMFLAGS_KEEP);
+            G.CStreaming_LoadAllRequestedModels(0);
+        }
+        if (!model_loaded(mi)) {
+            mp_log_rpc("skin %d: model %d did not load", id, mi);
+            g_skin_cur = id;              /* do not retry every frame */
+            STAGE("game");
+            return;
+        }
+    } else {
+        if (!special_dff_exists(k->dff)) {
+            mp_log_rpc("skin %d: '%s' is not a special model, keeping the current one", id, k->dff);
+            g_skin_cur = id;
+            STAGE("game");
+            return;
+        }
+        mi = MI_PLAYER;
+    }
     void **vt = *(void ***)ped;      /* the vptr points past offset-to-top and typeinfo */
     void (*delete_rw)(void *) = (void (*)(void *))vt[VSLOT_DELETERWOBJECT];
     void (*set_model)(void *, unsigned) = (void (*)(void *, unsigned))vt[VSLOT_SETMODELINDEX];
-    STAGE("skin");
     G.CWorld_Remove(ped);
     delete_rw(ped);
-    G.CStreaming_RequestSpecialModel(MI_PLAYER, dff, STREAMFLAGS_KEEP);
-    G.CStreaming_LoadAllRequestedModels(0);
-    if (!model_loaded(MI_PLAYER)) {
-        /* unknown dff: go back to Claude rather than create a clump from nothing */
-        G.CStreaming_RequestSpecialModel(MI_PLAYER, "player", STREAMFLAGS_KEEP);
+    if (mi == MI_PLAYER) {
+        G.CStreaming_RequestSpecialModel(MI_PLAYER, k->dff, STREAMFLAGS_KEEP);
         G.CStreaming_LoadAllRequestedModels(0);
-        id = 0;
+        if (!model_loaded(MI_PLAYER)) {
+            G.CStreaming_RequestSpecialModel(MI_PLAYER, "player", STREAMFLAGS_KEEP);
+            G.CStreaming_LoadAllRequestedModels(0);
+            id = 0;
+        }
     }
-    set_model(ped, MI_PLAYER);
+    set_model(ped, (unsigned)mi);
     G.CWorld_Add(ped);
     g_skin_cur = id;
     g_skin_ped = ped;

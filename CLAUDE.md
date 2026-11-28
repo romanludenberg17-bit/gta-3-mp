@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.3.0** (RP game mode in Lua, skins shop, custom overlay UI, 3D markers).
+UDP server. Current version **0.3.1** (RP game mode in Lua, skins shop, custom overlay UI, 3D markers).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -77,8 +77,11 @@ AOSP testkey into `tools/cache/` (git-ignored).
 
 15. **Skins** (protocol v3: `mp_state.model` is a skin id from `shared/skins.h`; keep
    `gamemodes/rp/skins.lua` in sync — test_skins checks it). Local: what CPed::Undress/Dress do
-   (not exported in v1.9): CWorld::Remove, vtable DeleteRwObject (slot 7), RequestSpecialModel
-   (MI_PLAYER, dff) — the mobile version removes the old model itself —, LoadAllRequestedModels,
+   (not exported in v1.9): CWorld::Remove, vtable DeleteRwObject (slot 7), then regular ped skins
+   switch the ped to their model index; special characters only: RequestSpecialModel(MI_PLAYER,
+   dff) — ONLY for names found in `*CStreaming::ms_pExtraObjectsDir` (`CDirectory::FindItem`);
+   regular peds are not in it and an unknown name crashed in CdStreamRead (0.3.0) —,
+   the mobile version removes the old model itself —, LoadAllRequestedModels,
    check `ms_aInfoForModel[mi].loadState` (+0x10, stride 0x20; falls back to "player"), vtable
    SetModelIndex (slot 4), CWorld::Add. Vtable slots are indexed from the vptr (`vt[slot]`), the
    copied tables from their start (`tbl[2 + slot]`). Remote special skins share the 4 special
