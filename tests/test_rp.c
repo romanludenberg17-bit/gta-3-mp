@@ -39,6 +39,7 @@ static int gametexts;
 static int pos_set;
 static int skin = -1;
 static int weapons_reset, weapon_given[16];
+static int dealer_n = -1, car_model, car_warp, cars_spawned;
 
 static void on_rpc(const uint8_t *d, size_t n)
 {
@@ -75,6 +76,18 @@ static void on_rpc(const uint8_t *d, size_t n)
         break;
     case RPC_S_SKIN:
         skin = rpc_ru16(&r);
+        break;
+    case RPC_S_DEALER:
+        rpc_ru16(&r);
+        for (int i = 0; i < 7; i++) rpc_rf32(&r);
+        dealer_n = rpc_ru8(&r);
+        break;
+    case RPC_S_SPAWN_CAR:
+        car_model = rpc_ru16(&r);
+        for (int i = 0; i < 4; i++) rpc_rf32(&r);
+        rpc_ru8(&r); rpc_ru8(&r);
+        car_warp = rpc_ru8(&r);
+        cars_spawned++;
         break;
     case RPC_S_RESET_WEAPONS:
         weapons_reset++;
@@ -173,7 +186,7 @@ int main(int argc, char **argv)
     int nm = 0;
     for (int i = 0; i < 400; i++)
         nm += markers[i];
-    CHECK(nm == 1 + 10 + 6 + 3);
+    CHECK(nm == 1 + 10 + 6 + 3 + 1);              /* job, houses, businesses, gangs, showroom */
     CHECK(skin >= 1 && skin <= 4);                /* a cheap starter skin, never Claude */
     printf("  register + markers: OK\n");
 
@@ -309,6 +322,43 @@ int main(int argc, char **argv)
         WAIT(last_dialog == 99, 2000);
         CHECK(last_dialog == 99);
         printf("  DM death drop + pickup + /top: OK\n");
+    }
+
+    /* ---- showroom + own cars ---- */
+    {
+        int32_t m0 = money;
+        marker(60, 1);
+        WAIT(dealer_n > 0, 2000);
+        CHECK(dealer_n == 19);
+        answer(90, 1, 5, "");                    /* Kuruma, $15 000 */
+        WAIT(cars_spawned == 1, 2000);
+        CHECK(cars_spawned == 1 && car_model == 111 && car_warp == 1 && money == m0 - 15000);
+        marker(60, 0);
+        mpn_send_chat("/car");
+        last_dialog = -1;
+        WAIT(last_dialog == 91, 2000);
+        CHECK(last_dialog == 91);
+        answer(91, 1, 0, "");                    /* call it */
+        WAIT(cars_spawned == 2, 2000);
+        CHECK(cars_spawned == 2 && car_model == 111 && car_warp == 0);
+        printf("  car showroom + own car: OK\n");
+        last_dialog = -1;
+        mpn_send_chat("/admin");                 /* Tester is an admin in this test */
+        WAIT(last_dialog == 92, 2000);
+        CHECK(last_dialog == 92);
+        answer(92, 1, 0, "");                    /* first player: itself */
+        WAIT(last_dialog == 93, 2000);
+        CHECK(last_dialog == 93);
+        CHECK(!chat_has("Античит"));
+        printf("  admin panel: OK\n");
+        int32_t m1 = money;
+        int cs = cars_spawned;
+        fprintf(console, "give Tester money 777\n");
+        fprintf(console, "give 0 car Infernus\n");
+        fflush(console);
+        WAIT(money == m1 + 777 && cars_spawned == cs + 1, 3000);
+        CHECK(money == m1 + 777 && cars_spawned == cs + 1 && car_model == 101);
+        printf("  console /give money + car: OK\n");
     }
 
     /* ---- PayDay: +100 gang salary -50 house tax ---- */

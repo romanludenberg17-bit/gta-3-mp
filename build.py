@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.5.0'
+VERSION_NAME = '0.5.1'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
@@ -39,6 +39,47 @@ KNOWN_LIBR1_SHA256 = '71ec310e0c0bbc47d5c2bf0153a476ffe3a18c1ce0eb69185e0a7e6a52
 # the same build with the Russian translation (only the language table and the
 # font width tables in .data differ: code and symbols are identical)
 KNOWN_LIBR1_RUS_SHA256 = '4c1b4c2b231366e60f5c0dbc14b07f4807ff628557f15dcb76784c680b9f5292'
+
+
+def _default_server():
+    p = os.path.join(ROOT, 'client/server.txt')
+    if os.path.isfile(p):
+        for line in open(p, encoding='utf-8'):
+            line = line.strip()
+            if line and not line.startswith('#'):
+                return line
+    return ''
+
+
+DEFAULT_SERVER = _default_server()
+
+RUS_FILES = ('assets/TEXT/french.gxt', 'assets/assetfile.txt', 'assets/models/fonts.txd',
+             'lib/arm64-v8a/libR1.so')
+
+
+def add_menu_art(tree):
+    """The pause/main menu background: our picture (with its own logo) instead of the
+    game's background; the character cut-outs and the old logos become transparent.
+    The picture also goes to assets/gta3mp/ for the PC-style pause menu overlay."""
+    src = os.path.join(ROOT, 'client/branding/menu_bg.jpg')
+    os.makedirs(os.path.join(tree, 'assets/gta3mp'), exist_ok=True)
+    shutil.copy(src, os.path.join(tree, 'assets/gta3mp/menu_bg.jpg'))
+    try:
+        from PIL import Image
+    except ImportError:
+        print('   (Pillow not installed: game menu textures unchanged)')
+        return
+    menu = os.path.join(tree, 'assets/es2/menu')
+    if not os.path.isdir(menu):
+        return
+    bg = os.path.join(menu, 'mm_bg_43.png')
+    if os.path.isfile(bg):
+        size = Image.open(bg).size
+        Image.open(src).convert('RGB').resize(size, Image.LANCZOS).save(bg)
+    for f in os.listdir(menu):
+        if f.startswith(('mm_char_', 'mm_logo')) and f.endswith('.png'):
+            p = os.path.join(menu, f)
+            Image.new('RGBA', Image.open(p).size, (0, 0, 0, 0)).save(p)
 
 
 def run(*cmd, **kw):
@@ -118,6 +159,15 @@ def build_java():
     run('javac', '-nowarn', '-Xlint:-options', '--release', '8', '-d', stubs, *src_stubs)
     src = [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(ROOT, 'client/java'))
            for f in fs if f.endswith('.java')]
+    # the server every copy of the APK connects to by default (client/server.txt or --server)
+    host, port = DEFAULT_SERVER.rsplit(':', 1) if ':' in DEFAULT_SERVER else (DEFAULT_SERVER, '7777')
+    gen = os.path.join(jb, 'gen')
+    os.makedirs(gen)
+    with open(os.path.join(gen, 'Defaults.java'), 'w', encoding='utf-8') as f:
+        f.write('package com.gta3mp;\nfinal class Defaults {\n'
+                f'    static final String HOST = "{host.strip()}";\n'
+                f'    static final int PORT = {int(port)};\n}}\n')
+    src.append(os.path.join(gen, 'Defaults.java'))
     run('javac', '-Xlint:-options', '--release', '8', '-encoding', 'UTF-8', '-cp', stubs,
         '-d', classes, *src)
     cls = [os.path.join(r, f) for r, _, fs in os.walk(classes) for f in fs if f.endswith('.class')]
@@ -187,6 +237,17 @@ def main():
     args = sys.argv[1:]
     variant = 'full'
     suffix = ''
+    rus_apk = None
+    if '--rus' in args:                          # take only the Russian translation from this APK
+        i = args.index('--rus')
+        rus_apk = args[i + 1]
+        del args[i:i + 2]
+        suffix = '-RUS'
+    global DEFAULT_SERVER
+    if '--server' in args:                       # host[:port] baked in as the default server
+        i = args.index('--server')
+        DEFAULT_SERVER = args[i + 1]
+        del args[i:i + 2]
     if '--suffix' in args:                       # e.g. --suffix RUS for the translated base APK
         i = args.index('--suffix')
         suffix = '-' + args[i + 1]
@@ -211,6 +272,17 @@ def main():
     print('-- unpacking', src_apk)
     with zipfile.ZipFile(src_apk) as z:
         z.extractall(tree)
+    if rus_apk:
+        # The translated APK keeps its game data elsewhere (fastman92 launcher), so only
+        # the translation goes into the user's APK: Russian text in the French slot,
+        # the Cyrillic font and the libR1 with its font width / language tables.
+        print('-- adding the Russian translation from', rus_apk)
+        with zipfile.ZipFile(rus_apk) as z:
+            for n in RUS_FILES:
+                dst = os.path.join(tree, n)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, 'wb') as f:
+                    f.write(z.read(n))
     libr1 = os.path.join(tree, 'lib/arm64-v8a/libR1.so')
     if not os.path.isfile(libr1):
         sys.exit('lib/arm64-v8a/libR1.so not found: GTA III v1.9 arm64 APK required')
@@ -242,6 +314,9 @@ def main():
 
     print('-- building classes2.dex (com.gta3mp.MP)')
     shutil.copy(build_java(), os.path.join(tree, 'classes2.dex'))
+
+    print('-- menu art (client/branding/menu_bg.jpg)')
+    add_menu_art(tree)
 
     # optional data mods (game data, never in git): client/assets/gta3mp/{handling.cfg,carcols.dat}
     if os.path.isdir(os.path.join(ROOT, 'client/assets')):

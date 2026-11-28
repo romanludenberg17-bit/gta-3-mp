@@ -7,4 +7,5 @@ public abstract class Context {
     public Object getSystemService(String name) { throw new RuntimeException(); }
     public android.content.res.Resources getResources() { throw new RuntimeException(); }
     public android.content.res.AssetManager getAssets() { throw new RuntimeException(); }
+    public void startActivity(Intent i) { throw new RuntimeException(); }
 }

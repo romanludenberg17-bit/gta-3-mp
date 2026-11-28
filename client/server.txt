@@ -1,0 +1,4 @@
+# The server every copy of the APK connects to by default (host[:port]).
+# Put a permanent address here: a playit.gg tunnel (works even behind a "grey" provider IP),
+# a DuckDNS name updated by the server (-ddns, see server/windows/README.txt) or a VPS.
+# Empty = players type the address themselves.

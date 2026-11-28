@@ -178,6 +178,11 @@ static int game_resolve(void)
     RESOLVE(CStreaming_ms_pExtraObjectsDir, "_ZN10CStreaming19ms_pExtraObjectsDirE");
     RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
     RESOLVE(CVehicle_new, "_ZN8CVehiclenwEm");
+    RESOLVE(CCamera_SetCamPositionForFixedMode, "_ZN7CCamera26SetCamPositionForFixedModeERK7CVectorS2_");
+    RESOLVE(CCamera_TakeControlNoEntity, "_ZN7CCamera19TakeControlNoEntityERK7CVectorsi");
+    RESOLVE(CRadar_SetEntityBlip, "_ZN6CRadar13SetEntityBlipE9eBlipTypeij12eBlipDisplay");
+    RESOLVE(CRadar_ChangeBlipColour, "_ZN6CRadar16ChangeBlipColourEij");
+    RESOLVE(CPools_GetPedRef, "_ZN6CPools9GetPedRefEP4CPed");
     RESOLVE(CAutomobile_ctor, "_ZN11CAutomobileC1Eih");
     RESOLVE(CBoat_ctor, "_ZN5CBoatC1Eih");
     RESOLVE(CAutomobile_BlowUpCar, "_ZN11CAutomobile9BlowUpCarEP7CEntity");
@@ -310,6 +315,9 @@ typedef struct {
     int      weapon;         /* weapon the puppet holds */
     int      dead_shown;     /* death animation played for MP_FLAG_DEAD */
     uint64_t veh_retry_at;
+    int      blip;           /* radar/map blip that follows the ped (-1 = none) */
+    void    *blip_ped;
+    int      blip_color;
 } remote_ped;
 
 static remote_ped g_rp[GTA3MP_MAX_PLAYERS];
@@ -414,6 +422,11 @@ static void unseat(void *ped);
 static void despawn(int id)
 {
     remote_ped *r = &g_rp[id];
+    if (r->blip_ped) {
+        if (G.CRadar_ClearBlip)
+            G.CRadar_ClearBlip(r->blip);         /* stale handles are ignored by the game */
+        r->blip_ped = NULL;
+    }
     if (r->ped && ped_alive(r->ped)) {
         if (FLD(r->ped, OFF_PED_INVEHICLE, uint8_t) || FLD(r->ped, OFF_PED_VEHICLE, void *))
             unseat(r->ped);
@@ -457,6 +470,26 @@ static void spawn(int id, const mpn_remote_t *m, uint64_t now)
 }
 
 static void remote_weapon(remote_ped *r, const mp_state *s, uint64_t now);
+
+/* players on the radar and the map: an entity blip follows the ped (in a car the
+ * seated ped moves with it). Colours: radar trace colours (0 red .. 4 yellow) */
+static void remote_blip(remote_ped *r, const mpn_remote_t *m)
+{
+    if (!G.CRadar_SetEntityBlip || !G.CPools_GetPedRef)
+        return;
+    int color = m->role == MP_ROLE_OWNER ? 4 : m->role == MP_ROLE_ADMIN ? 0 : 2;
+    if (r->blip_ped != r->ped) {
+        if (r->blip_ped)
+            G.CRadar_ClearBlip(r->blip);
+        r->blip = G.CRadar_SetEntityBlip(BLIP_CHAR, G.CPools_GetPedRef(r->ped), (unsigned)color,
+                                          BLIP_DISPLAY_BLIP_ONLY);
+        r->blip_ped = r->ped;
+        r->blip_color = color;
+    } else if (r->blip_color != color) {
+        G.CRadar_ChangeBlipColour(r->blip, (unsigned)color);
+        r->blip_color = color;
+    }
+}
 
 static void apply_state(remote_ped *r, const mpn_remote_t *m, uint64_t now)
 {
@@ -1024,6 +1057,176 @@ void mp_death_info(void *ped, rpc_w *w)
         w->buf[at] = n;
 }
 
+/* ---- own car and the showroom ------------------------------------------- */
+static void *g_my_car;                    /* the car the server gave us (RPC_S_SPAWN_CAR) */
+
+static void set_heading_matrix(void *v, float deg)
+{
+    float h = deg * 3.14159265f / 180.f, c = cosf(h), sn = sinf(h);
+    float *r = (float *)((uint8_t *)v + OFF_MAT_RIGHT);
+    float *f = (float *)((uint8_t *)v + OFF_MAT_FORWARD);
+    float *u = (float *)((uint8_t *)v + OFF_MAT_UP);
+    r[0] = c;   r[1] = sn; r[2] = 0;
+    f[0] = -sn; f[1] = c;  f[2] = 0;
+    u[0] = 0;   u[1] = 0;  u[2] = 1;
+}
+
+static float ground_z(float x, float y, float z)
+{
+    if (z > -99.f)
+        return z;
+    float p[3] = {x, y, 20.f};
+    G.CStreaming_LoadScene(p);
+    float gz = G.CWorld_FindGroundZForCoord(x, y);
+    return (gz > -50.f && gz < 300.f) ? gz : 15.f;
+}
+
+/* a mission-owned car (never removed by the population code) */
+static void *make_car(int model, float x, float y, float z, float hdeg, int c1, int c2, int lock)
+{
+    if (model < 90 || model > 160 || !game_load_model(model))
+        return NULL;
+    STAGE("make_car");
+    void *v = G.CVehicle_new(VEH_POOL_STRIDE);
+    if (!v) {
+        STAGE("game");
+        return NULL;
+    }
+    G.CAutomobile_ctor(v, model, CREATED_BY_MISSION_VEH);
+    set_heading_matrix(v, hdeg);
+    float pos[3] = {x, y, ground_z(x, y, z) + 1.0f};
+    ent_set_pos(v, pos);
+    if (c1 < 255)
+        FLD(v, OFF_VEH_COLOUR, uint8_t) = (uint8_t)c1;
+    if (c2 < 255)
+        FLD(v, OFF_VEH_COLOUR + 1, uint8_t) = (uint8_t)c2;
+    FLD(v, OFF_VEH_DOORLOCK, int) = lock;
+    ent_set_status(v, STATUS_ABANDONED);
+    G.CEntity_UpdateRwFrame(v);
+    G.CWorld_Add(v);
+    STAGE("game");
+    return v;
+}
+
+static void own_car_frame(void)
+{
+    car_req c;
+    if (!rpcc_take_car_request(&c))
+        return;
+    void *me = G.FindPlayerPed();
+    if (g_my_car && puppet_veh(g_my_car) && veh_kind(g_my_car) == MP_VEH_CAR &&
+        remote_of_vehicle(g_my_car) < 0)
+        veh_destroy(g_my_car);              /* kept (orphaned) if we sit in it */
+    g_my_car = make_car(c.model, c.x, c.y, c.z, c.h, c.c1, c.c2, 1 /* unlocked */);
+    mp_log("own car %d %s", c.model, g_my_car ? "created" : "FAILED");
+    if (g_my_car && c.warp && me && !FLD(me, OFF_PED_INVEHICLE, uint8_t))
+        warp_into(me, g_my_car, 1, STATUS_PLAYER);
+}
+
+static struct {
+    int   active;
+    dealer_req req;
+    int   idx;
+    void *veh;
+    float rot, dist;
+    float pos[3];
+} g_dl;
+static volatile int g_dl_want = -1, g_dl_zoom, g_dl_close;
+
+static void dealer_camera(void)
+{
+    float dx = g_dl.req.cam[0] - g_dl.pos[0], dy = g_dl.req.cam[1] - g_dl.pos[1];
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.1f) {
+        dx = 1;
+        dy = 0;
+        len = 1;
+    }
+    float cam[3] = {g_dl.pos[0] + dx / len * g_dl.dist, g_dl.pos[1] + dy / len * g_dl.dist,
+                    g_dl.pos[2] + 0.6f + g_dl.dist * 0.25f};
+    float up[3] = {0, 0, 0}, tgt[3] = {g_dl.pos[0], g_dl.pos[1], g_dl.pos[2] + 0.3f};
+    G.CCamera_SetCamPositionForFixedMode(G.TheCamera, cam, up);
+    G.CCamera_TakeControlNoEntity(G.TheCamera, tgt, 2 /* jump cut */, 1 /* script */);
+}
+
+static void dealer_close(void)
+{
+    if (g_dl.veh && puppet_veh(g_dl.veh))
+        veh_destroy(g_dl.veh);
+    g_dl.veh = NULL;
+    if (g_dl.active) {
+        G.CCamera_Restore(G.TheCamera);
+        uint8_t focus = *G.CWorld_PlayerInFocus;
+        G.CPlayerInfo_MakePlayerSafe(G.CWorld_Players + focus * PLAYERINFO_STRIDE, 0);
+    }
+    g_dl.active = 0;
+}
+
+static void dealer_frame(void)
+{
+    dealer_req rq;
+    if (rpcc_take_dealer(&rq)) {
+        dealer_close();
+        if (rq.n > 0 && G.CCamera_SetCamPositionForFixedMode && G.CCamera_TakeControlNoEntity) {
+            STAGE("dealer");
+            g_dl.req = rq;
+            g_dl.active = 1;
+            g_dl.idx = -1;
+            g_dl.dist = 7.f;
+            g_dl.rot = rq.car[3];
+            g_dl.pos[0] = rq.car[0];
+            g_dl.pos[1] = rq.car[1];
+            g_dl.pos[2] = ground_z(rq.car[0], rq.car[1], rq.car[2]);
+            g_dl_want = 0;
+            g_dl_close = 0;
+            uint8_t focus = *G.CWorld_PlayerInFocus;
+            G.CPlayerInfo_MakePlayerSafe(G.CWorld_Players + focus * PLAYERINFO_STRIDE, 1);
+            dealer_camera();
+            STAGE("game");
+        }
+    }
+    if (!g_dl.active)
+        return;
+    if (g_dl_close) {
+        g_dl_close = 0;
+        dealer_close();
+        return;
+    }
+    STAGE("dealer");
+    int want = g_dl_want;
+    if (want >= 0 && want < g_dl.req.n && want != g_dl.idx) {
+        if (g_dl.veh && puppet_veh(g_dl.veh))
+            veh_destroy(g_dl.veh);
+        g_dl.idx = want;
+        g_dl.veh = make_car(g_dl.req.model[want], g_dl.pos[0], g_dl.pos[1], g_dl.pos[2], g_dl.rot,
+                            255, 255, CARLOCK_LOCKED);
+    }
+    int z = g_dl_zoom;
+    if (z) {
+        g_dl_zoom = 0;
+        g_dl.dist -= z * 1.2f;
+        if (g_dl.dist < 4.f)
+            g_dl.dist = 4.f;
+        if (g_dl.dist > 13.f)
+            g_dl.dist = 13.f;
+        dealer_camera();
+    }
+    if (g_dl.veh && puppet_veh(g_dl.veh)) {
+        /* the car turns slowly on its spot */
+        g_dl.rot += 0.5f;
+        float p[3];
+        ent_get_pos(g_dl.veh, p);
+        set_heading_matrix(g_dl.veh, g_dl.rot);
+        p[0] = g_dl.pos[0];
+        p[1] = g_dl.pos[1];
+        ent_set_pos(g_dl.veh, p);
+        memset((uint8_t *)g_dl.veh + OFF_PHYS_MOVESPEED, 0, 24);
+        G.CPhysical_RemoveAndAdd(g_dl.veh);
+        G.CEntity_UpdateRwFrame(g_dl.veh);
+    }
+    STAGE("game");
+}
+
 /* ---- parked cars (from a CLEO "car parks" mod: 00A5 CREATE_CAR + 0175 heading)
  * registered as the game's own car generators: cars appear and respawn */
 static const struct { int model; float x, y, z, h; } PARKED[] = {
@@ -1190,6 +1393,8 @@ static void mp_frame(void)
         if (g_veh_sync)
             passenger_frame();
         orphans_frame();
+        own_car_frame();
+        dealer_frame();
     }
     for (int id = 0; id < GTA3MP_MAX_PLAYERS; id++) {
         remote_ped *r = &g_rp[id];
@@ -1243,6 +1448,10 @@ static void mp_frame(void)
             if (g_veh_sync) {
                 STAGE("mp_frame:vehicle");
                 remote_vehicle(id, r, m, now);
+            }
+            if (r->ped) {
+                STAGE("mp_frame:blip");
+                remote_blip(r, m);
             }
         }
     }
@@ -1460,9 +1669,19 @@ static volatile int g_autostart;      /* armed by Java (online mode) */
 static int g_autostart_done;
 static uint64_t g_menu_since;
 
+static volatile int g_resume_req;
+static void (*CMenuManager_RequestFrontEndShutDown)(void *menu);
+
 static void hook_CMenuManager_Process(void *self)
 {
     orig_CMenuManager_Process(self);
+    if (g_resume_req) {
+        g_resume_req = 0;
+        /* "Продолжить" of the PC-style pause menu (Java) */
+        if (CMenuManager_RequestFrontEndShutDown && G.FrontEndMenuManager &&
+            G.FrontEndMenuManager[OFF_MENU_ACTIVE])
+            CMenuManager_RequestFrontEndShutDown(G.FrontEndMenuManager);
+    }
     if (!g_autostart || g_autostart_done || g_game_running || !G.FrontEndMenuManager) {
         g_menu_since = 0;
         return;
@@ -1514,10 +1733,6 @@ static void car_camera(void *veh)
     int mode = FLD(cam, OFF_CCAM_MODE, int16_t);
     if (mode != CAM_MODE_STRING && mode != CAM_MODE_BEHINDCAR)
         return;
-    const float *v = (const float *)((uint8_t *)veh + OFF_PHYS_MOVESPEED);
-    float speed = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    float extra = speed * 20.f;
-    FLD(cam, OFF_CCAM_FOV, float) = g_car_fov + (extra > 12.f ? 12.f : extra);
     if (dx == 0 && dy == 0)
         return;
     float c[3], *src = (float *)(cam + OFF_CCAM_SOURCE);
@@ -1535,12 +1750,67 @@ static void car_camera(void *veh)
     src[2] += dy * 0.02f;
 }
 
+/* ---- car view: the chase camera of the mobile port sits low and close, the car's
+ * rear is cut off on wide screens. Just before the camera frame is pushed to
+ * RenderWare (CCamera::Process: RwMatrixUpdate + RwFrameUpdateObjects on the
+ * RwCamera's frame) it is moved back and up and pitched down a little; the
+ * FOV goes through CDraw::SetFOV. */
+static void *(*orig_RwFrameUpdateObjects)(void *frame);
+static void (*orig_CDraw_SetFOV)(float fov);
+static volatile int g_car_view;          /* the local player drives/rides, modern camera on */
+static float g_car_speed;
+
+static int car_view_active(void)
+{
+    if (!g_car_view || !G.TheCamera)
+        return 0;
+    uint8_t *cam = active_cam();
+    if (!cam)
+        return 0;
+    int mode = FLD(cam, OFF_CCAM_MODE, int16_t);
+    return mode == CAM_MODE_STRING || mode == CAM_MODE_BEHINDCAR;
+}
+
+static void *hook_RwFrameUpdateObjects(void *frame)
+{
+    if (frame && G.TheCamera && car_view_active()) {
+        void *rwcam = FLD(G.TheCamera, OFF_CAMERA_RWCAMERA, void *);
+        if (rwcam && FLD(rwcam, 8, void *) == frame) {     /* RwObject.parent = the frame */
+            float *m = (float *)((uint8_t *)frame + RWFRAME_MODELLING);
+            float *up = m + 4, *at = m + 8, *pos = m + 12;
+            float back = 1.6f, lift = 0.7f, tilt = 0.10f;
+            for (int k = 0; k < 3; k++)
+                pos[k] += -at[k] * back + up[k] * lift;
+            /* pitch down: rotate at/up around right by `tilt` radians */
+            float c = cosf(tilt), sn = sinf(tilt);
+            float na[3], nu[3];
+            for (int k = 0; k < 3; k++) {
+                na[k] = at[k] * c - up[k] * sn;
+                nu[k] = up[k] * c + at[k] * sn;
+            }
+            memcpy(at, na, 12);
+            memcpy(up, nu, 12);
+        }
+    }
+    return orig_RwFrameUpdateObjects(frame);
+}
+
+static void hook_CDraw_SetFOV(float fov)
+{
+    if (car_view_active()) {
+        float extra = g_car_speed * 20.f;
+        fov = g_car_fov + (extra > 12.f ? 12.f : extra);
+    }
+    orig_CDraw_SetFOV(fov);
+}
+
 static void hook_CPad_UpdatePads(void)
 {
     orig_CPad_UpdatePads();
     if (!g_game_running || !G.CCamera_m_bUseMouse3rdPerson)
         return;
     if (!g_cam_modern) {
+        g_car_view = 0;
         if (g_mouse_cam_set) {           /* switched off: back to the classic camera */
             *G.CCamera_m_bUseMouse3rdPerson = 0;
             g_mouse_cam_set = 0;
@@ -1551,7 +1821,10 @@ static void hook_CPad_UpdatePads(void)
         return;                          /* pause menu uses the pointer itself */
     void *me = G.FindPlayerPed();
     void *veh = me && FLD(me, OFF_PED_INVEHICLE, uint8_t) ? FLD(me, OFF_PED_VEHICLE, void *) : NULL;
+    g_car_view = veh != NULL;
     if (veh) {
+        const float *v = (const float *)((uint8_t *)veh + OFF_PHYS_MOVESPEED);
+        g_car_speed = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         car_camera(veh);
         return;
     }
@@ -1605,6 +1878,45 @@ static void hook_CGame_Process(void)
     g_in_car = me && FLD(me, OFF_PED_INVEHICLE, uint8_t);
 }
 
+/* Free-aim crosshair for fists/melee (the game draws one only for guns). Same
+ * spot the 3rd-person aim uses: TheCamera m_f3rdPersonCHairMultX/Y right after the
+ * mouse accel (CCamera::Find3rdPersonCamTargetVector: ldr s1,[x21,#0x1a8]). */
+static void draw_melee_crosshair(void)
+{
+    if (!g_cam_modern || !g_on_foot || !G.TheCamera || !G.CSprite2d_DrawRect)
+        return;
+    if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE])
+        return;
+    if (G.CCutsceneMgr_ms_running && *G.CCutsceneMgr_ms_running)
+        return;
+    void *me = G.FindPlayerPed();
+    if (!me)
+        return;
+    int8_t slot = FLD(me, OFF_PED_CURWEAPON, int8_t);
+    if (slot > 1)
+        return;                          /* guns: the game's own crosshair */
+    int ps = FLD(me, OFF_PED_STATE, int);
+    if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD)
+        return;
+    const float *mult = (const float *)((uint8_t *)G.TheCamera + OFF_CAM_CHAIR_MULT);
+    float mx = mult[0] > 0.2f && mult[0] < 0.8f ? mult[0] : 0.53f;
+    float my = mult[1] > 0.2f && mult[1] < 0.8f ? mult[1] : 0.40f;
+    float W = (float)G.OS_ScreenGetWidth(), H = (float)G.OS_ScreenGetHeight();
+    float cx = W * mx, cy = H * my, u = H * 0.004f, len = H * 0.016f, gap = H * 0.008f;
+    uint32_t white = rgba(255, 255, 255, 210), black = rgba(0, 0, 0, 160);
+    float bars[4][4] = {
+        RECT(cx - gap - len, cy - u, cx - gap, cy + u), RECT(cx + gap, cy - u, cx + gap + len, cy + u),
+        RECT(cx - u, cy - gap - len, cx + u, cy - gap), RECT(cx - u, cy + gap, cx + u, cy + gap + len),
+    };
+    for (int i = 0; i < 4; i++) {
+        float o[4] = {bars[i][0] - 1, bars[i][1] + 1, bars[i][2] + 1, bars[i][3] - 1};
+        G.CSprite2d_DrawRect(o, &black);
+        G.CSprite2d_DrawRect(bars[i], &white);
+    }
+    float dot[4] = RECT(cx - u, cy - u, cx + u, cy + u);
+    G.CSprite2d_DrawRect(dot, &white);
+}
+
 static void hook_CHud_Draw(void)
 {
     static int first = 1;
@@ -1613,6 +1925,9 @@ static void hook_CHud_Draw(void)
         mp_log("first CHud::Draw");
     }
     orig_CHud_Draw();
+    STAGE("crosshair");
+    draw_melee_crosshair();
+    STAGE("game");
     pthread_mutex_lock(&g_tick_mu);
     draw_overlay();
     pthread_mutex_unlock(&g_tick_mu);
@@ -1812,6 +2127,54 @@ JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetCarFov(JNIEnv *env, jclass cl
     g_car_fov = fov < 60.f ? 60.f : fov > 110.f ? 110.f : fov;
 }
 
+/* 1 = the game's pause menu is open over a running game (Java shows its own menu) */
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativePauseMenu(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return g_ok && g_game_running && G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE] &&
+           CMenuManager_RequestFrontEndShutDown;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeResume(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    g_resume_req = 1;
+}
+
+/* the local player's role from the roster (MP_ROLE_*): Java shows the admin button */
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeMyRole(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    int me = mpn_my_id;
+    if (mpn_status() != MPN_CONNECTED || me < 0 || me >= GTA3MP_MAX_PLAYERS || !mpn_remote[me].used)
+        return 0;
+    return mpn_remote[me].role;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeDealerShow(JNIEnv *env, jclass cls, jint idx)
+{
+    (void)env;
+    (void)cls;
+    g_dl_want = idx;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeDealerZoom(JNIEnv *env, jclass cls, jint dir)
+{
+    (void)env;
+    (void)cls;
+    g_dl_zoom += dir;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeDealerClose(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    g_dl_close = 1;
+}
+
 JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetVehSync(JNIEnv *env, jclass cls, jint on)
 {
     (void)env;
@@ -1918,10 +2281,16 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
         if (got_hook("_ZN4CPed13InflictDamageEPv11eWeaponTypef14ePedPieceTypesh",
                      (void *)hook_CPed_InflictDamage, (void **)&orig_CPed_InflictDamage) != 0)
             orig_CPed_InflictDamage = G.CPed_InflictDamage;
+        *(void **)&CMenuManager_RequestFrontEndShutDown =
+            dlsym(g_r1, "_ZN12CMenuManager23RequestFrontEndShutDownEv");
         /* optional: the multiplayer works without them */
         if (got_hook("_ZN12CMenuManager7ProcessEv", (void *)hook_CMenuManager_Process,
                      (void **)&orig_CMenuManager_Process) != 0)
             G.FrontEndMenuManager = NULL;
+        if (got_hook("_Z20RwFrameUpdateObjectsP7RwFrame", (void *)hook_RwFrameUpdateObjects,
+                     (void **)&orig_RwFrameUpdateObjects) != 0 ||
+            got_hook("_ZN5CDraw6SetFOVEf", (void *)hook_CDraw_SetFOV, (void **)&orig_CDraw_SetFOV) != 0)
+            mp_log("car view hooks not installed");
         if (got_hook("_ZN4CPad10UpdatePadsEv", (void *)hook_CPad_UpdatePads,
                      (void **)&orig_CPad_UpdatePads) != 0)
             G.CCamera_m_bUseMouse3rdPerson = NULL;

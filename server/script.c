@@ -31,6 +31,9 @@
  *   GetPlayerWanted(id)  GetPlayerVehicle(id) -> model (0 = on foot), passenger(bool)
  *   GetPlayerDeathWeapons(id) -> { {weapon, ammo}, ... } carried at the last death
  *   CreateMarker(..., flags = 4): a pickup everybody can walk into (no action button)
+ *   SpawnPlayerCar(id, model, x, y, z, heading, col1, col2, put_in)  (the player's own car)
+ *   ShowCarDealer(id, dialogid, {x, y, z, h}, {cx, cy, cz}, { {model, price, name}, ... })
+ *     3D showroom on the client; OnDialogResponse(id, dialogid, buy, index, "")
  */
 #include "server.h"
 
@@ -360,6 +363,61 @@ static int l_GetPlayerVehicle(lua_State *l)
     return 2;
 }
 
+static int l_SpawnPlayerCar(lua_State *l)
+{
+    rpc_w w;
+    rpc_begin(&w, RPC_S_SPAWN_CAR);
+    rpc_u16(&w, (uint16_t)luaL_checkinteger(l, 2));
+    for (int i = 3; i <= 6; i++)
+        rpc_f32(&w, (float)luaL_optnumber(l, i, i == 5 ? -100 : 0));
+    rpc_u8(&w, (uint8_t)luaL_optinteger(l, 7, 255));
+    rpc_u8(&w, (uint8_t)luaL_optinteger(l, 8, 255));
+    rpc_u8(&w, lua_toboolean(l, 9) ? 1 : 0);
+    srv_rpc(pid(l, 1), w.buf, w.n);
+    return 0;
+}
+
+static float tnum(lua_State *l, int t, int i, float def)
+{
+    lua_rawgeti(l, t, i);
+    float v = lua_isnumber(l, -1) ? (float)lua_tonumber(l, -1) : def;
+    lua_pop(l, 1);
+    return v;
+}
+
+static int l_ShowCarDealer(lua_State *l)
+{
+    rpc_w w;
+    rpc_begin(&w, RPC_S_DEALER);
+    rpc_u16(&w, (uint16_t)luaL_checkinteger(l, 2));
+    int n = 0;
+    if (lua_istable(l, 3) && lua_istable(l, 4) && lua_istable(l, 5)) {
+        for (int i = 1; i <= 4; i++)
+            rpc_f32(&w, tnum(l, 3, i, 0));
+        for (int i = 1; i <= 3; i++)
+            rpc_f32(&w, tnum(l, 4, i, 0));
+        n = (int)lua_rawlen(l, 5);
+        if (n > 60)
+            n = 60;
+        rpc_u8(&w, (uint8_t)n);
+        for (int i = 1; i <= n; i++) {
+            lua_rawgeti(l, 5, i);
+            int e = lua_gettop(l);
+            rpc_u16(&w, (uint16_t)tnum(l, e, 1, 0));
+            rpc_i32(&w, (int32_t)tnum(l, e, 2, 0));
+            lua_rawgeti(l, e, 3);
+            rpc_str(&w, lua_isstring(l, -1) ? lua_tostring(l, -1) : "?");
+            lua_pop(l, 2);
+        }
+    } else {
+        for (int i = 0; i < 7; i++)
+            rpc_f32(&w, 0);
+        rpc_u8(&w, 0);                     /* close */
+    }
+    srv_rpc(pid(l, 1), w.buf, w.n);
+    return 0;
+}
+
 static int l_GetPlayerDeathWeapons(lua_State *l)
 {
     uint8_t wt[13];
@@ -459,6 +517,8 @@ static const luaL_Reg NATIVES[] = {
     {"GetPlayerWanted", l_GetPlayerWanted},
     {"GetPlayerVehicle", l_GetPlayerVehicle},
     {"GetPlayerDeathWeapons", l_GetPlayerDeathWeapons},
+    {"SpawnPlayerCar", l_SpawnPlayerCar},
+    {"ShowCarDealer", l_ShowCarDealer},
     {"GetTickCount", l_GetTickCount},
     {"Kick", l_Kick},
     {"Hash", l_Hash},

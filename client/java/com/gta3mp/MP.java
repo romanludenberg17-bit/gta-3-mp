@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.5.0";
+    public static final String VERSION = "0.5.1";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -63,6 +63,12 @@ public final class MP {
     static native void nativeSetVehSync(int on);
     static native int nativePassengerPrompt();
     static native void nativeEnterPassenger();
+    static native void nativeDealerShow(int index);
+    static native void nativeDealerZoom(int dir);
+    static native void nativeDealerClose();
+    static native int nativeMyRole();
+    static native int nativePauseMenu();
+    static native void nativeResume();
 
     static TextView chatView, gameText;
     static Button menuButton;
@@ -234,11 +240,11 @@ public final class MP {
         // Free roam is armed before "New game", so the story intro never starts.
         final SharedPreferences p = prefs();
         applyControls();
-        final boolean auto = p.getInt("online", 0) == 1 && p.getString("host", "").length() > 0;
+        final boolean auto = p.getInt("online", 0) == 1 && p.getString("host", Defaults.HOST).length() > 0;
         if (auto) {
-            goOnline(p.getString("host", ""), p.getInt("port", 7777), p.getString("nick", ""),
+            goOnline(p.getString("host", Defaults.HOST), p.getInt("port", Defaults.PORT), p.getString("nick", ""),
                     p.getInt("spawn", 1));
-            toast("GTA3MP: онлайн, сервер " + p.getString("host", "") + ":" + p.getInt("port", 7777)
+            toast("GTA3MP: онлайн, сервер " + p.getString("host", Defaults.HOST) + ":" + p.getInt("port", Defaults.PORT)
                     + (autostartOn() ? ". Вход в мир начнётся сам." : ". Начните новую игру.")
                     + " Настройки — долгое нажатие на «Чат».");
         }
@@ -303,7 +309,7 @@ public final class MP {
         }
     }
 
-    static Button actionButton, passengerButton;
+    static Button actionButton, passengerButton, adminButton;
 
     /** "Действие": houses, shops, gangs open only on this button, never by themselves */
     static void updateActionButton() {
@@ -331,14 +337,108 @@ public final class MP {
         }
         boolean pass = !dialogOpen && nativeGameRunning() != 0 && nativePassengerPrompt() >= 0;
         passengerButton.setVisibility(pass ? View.VISIBLE : View.GONE);
+        // admins and the owner: a small 🛡 pill next to Чат/Меню opens the admin panel
+        if (adminButton == null || adminButton.getParent() == null) {
+            adminButton = Ui.floating("🛡", new View.OnClickListener() {
+                public void onClick(View v) { nativeChat("/admin"); }
+            });
+            adminButton.setMinimumWidth(Ui.dp(44));
+            adminButton.setVisibility(View.GONE);
+            act.addContentView(adminButton, Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL,
+                Ui.dp(185), Ui.dp(6)));
+        }
+        adminButton.setVisibility(nativeMyRole() > 0 ? View.VISIBLE : View.GONE);
     }
 
     static String esc(String s) {
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
+    // ------------------------------------------------------------ PC-style pause menu
+    static final String TELEGRAM = "https://t.me/rommy_apps";
+    static FrameLayout pauseMenu;
+    static boolean pauseSkipped;          // "Карта и настройки игры": the game's own menu this time
+
+    static void pauseTick() {
+        boolean open = nativePauseMenu() != 0;
+        if (!open) {
+            pauseSkipped = false;
+            if (pauseMenu != null) { Ui.remove(pauseMenu); pauseMenu = null; }
+            return;
+        }
+        if (pauseSkipped || (pauseMenu != null && pauseMenu.getParent() != null)) return;
+        pauseMenu = buildPauseMenu();
+        act.addContentView(pauseMenu, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    static TextView pauseItem(String label, final Runnable r) {
+        final TextView t = Ui.text(label.toUpperCase(), 30, 0xFFE8E8E8, true);
+        t.setTypeface(android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD_ITALIC));
+        t.setShadowLayer(6f, 2f, 2f, 0xFF000000);
+        t.setPadding(Ui.dp(18), Ui.dp(4), Ui.dp(18), Ui.dp(4));
+        t.setClickable(true);
+        t.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                t.setTextColor(Ui.ACCENT);
+                try { r.run(); } catch (Throwable e) { }
+            }
+        });
+        return t;
+    }
+
+    /** GTA III PC look: the picture, a dark band on the left, a big italic text list */
+    static FrameLayout buildPauseMenu() {
+        FrameLayout root = new FrameLayout(act);
+        root.setBackgroundColor(0xFF0B0F18);
+        root.setClickable(true);                        // the game's menu underneath gets nothing
+        try {
+            android.widget.ImageView bg = new android.widget.ImageView(act);
+            bg.setImageBitmap(android.graphics.BitmapFactory.decodeStream(act.getAssets().open("gta3mp/menu_bg.jpg")));
+            bg.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            root.addView(bg, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        } catch (Throwable t) { }
+        LinearLayout list = new LinearLayout(act);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setBackgroundColor(0x99000000);
+        list.setPadding(Ui.dp(26), Ui.dp(18), Ui.dp(26), Ui.dp(18));
+        TextView head = Ui.text("ПАУЗА", 16, Ui.ACCENT, true);
+        head.setPadding(Ui.dp(18), 0, 0, Ui.dp(6));
+        list.addView(head);
+        list.addView(pauseItem("Продолжить", new Runnable() {
+            public void run() { nativeResume(); }
+        }));
+        list.addView(pauseItem("Карта и настройки игры", new Runnable() {
+            public void run() { pauseSkipped = true; Ui.remove(pauseMenu); pauseMenu = null; }
+        }));
+        list.addView(pauseItem("Мультиплеер и управление", new Runnable() {
+            public void run() { showControlsDialog(); }
+        }));
+        list.addView(pauseItem("Сервер", new Runnable() {
+            public void run() { showConnectDialog(); }
+        }));
+        list.addView(pauseItem("📢 Наш Telegram", new Runnable() {
+            public void run() {
+                act.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse(TELEGRAM)));
+            }
+        }));
+        list.addView(pauseItem("Выйти из игры", new Runnable() {
+            public void run() { nativeDisconnect(); System.exit(0); }
+        }));
+        TextView ver = Ui.text("GTA3MP " + VERSION + "  ·  t.me/rommy_apps", 12, 0xB3FFFFFF, false);
+        ver.setPadding(Ui.dp(18), Ui.dp(10), 0, 0);
+        list.addView(ver);
+        root.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.MATCH_PARENT, Gravity.LEFT));
+        return root;
+    }
+
     static void uiTick() {
         if (act == null || act.isFinishing()) return;
+        try { pauseTick(); } catch (Throwable t) { }
         // chat lines: "RRGGBBAA\x1ftext" separated by newlines
         String chat = nativeChatLines();
         if (chat != null && !chat.equals(lastChat) && chatView != null) {
@@ -373,14 +473,126 @@ public final class MP {
             gameText.setText(f[3]);
             gameText.setVisibility(View.VISIBLE);
             gameTextUntil = System.currentTimeMillis() + Math.max(500, Integer.parseInt(f[1]));
+        } else if (f[0].equals("C") && f.length >= 4) {
+            String[] names = new String[(f.length - 2) / 2];
+            int[] prices = new int[names.length];
+            for (int i = 0; i < names.length; i++) {
+                names[i] = f[2 + i * 2];
+                try { prices[i] = Integer.parseInt(f[3 + i * 2]); } catch (Exception e) { }
+            }
+            showDealer(Integer.parseInt(f[1]), names, prices);
         } else if (f[0].equals("D") && f.length >= 7) {
             showServerDialog(Integer.parseInt(f[1]), Integer.parseInt(f[2]), f[3], f[4], f[5], f[6]);
         }
     }
 
+    // ------------------------------------------------------------ showroom
+    static FrameLayout dealerBar;
+    static int dealerIdx;
+
+    static String money(int v) {
+        String s = String.valueOf(v), out = "";
+        while (s.length() > 3) { out = " " + s.substring(s.length() - 3) + out; s = s.substring(0, s.length() - 3); }
+        return "$" + s + out;
+    }
+
+    /** the 3D showroom: the car turns in front of the camera, arrows switch models */
+    static void showDealer(final int dialog, final String[] names, final int[] prices) {
+        if (dealerBar != null) Ui.remove(dealerBar);
+        dialogOpen = true;
+        dealerIdx = 0;
+        dealerBar = new FrameLayout(act);
+        LinearLayout card = new LinearLayout(act);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setBackground(Ui.round(Ui.PANEL, 16, 0x33F2B705));
+        card.setPadding(Ui.dp(16), Ui.dp(10), Ui.dp(16), Ui.dp(10));
+        final TextView title = Ui.text("", 20, Ui.TEXT, true);
+        title.setGravity(Gravity.CENTER);
+        final TextView price = Ui.text("", 16, Ui.ACCENT, true);
+        price.setGravity(Gravity.CENTER);
+        final Runnable refresh = new Runnable() {
+            public void run() {
+                title.setText("◀   " + names[dealerIdx] + "   ▶");
+                price.setText(money(prices[dealerIdx]) + "   ·   " + (dealerIdx + 1) + " / " + names.length);
+                nativeDealerShow(dealerIdx);
+            }
+        };
+        card.addView(title);
+        card.addView(price);
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.leftMargin = Ui.dp(5);
+        bp.rightMargin = Ui.dp(5);
+        row.addView(Ui.button("◀", false, new View.OnClickListener() {
+            public void onClick(View v) { dealerIdx = (dealerIdx + names.length - 1) % names.length; refresh.run(); }
+        }), bp);
+        row.addView(Ui.button("🔍 −", false, new View.OnClickListener() {
+            public void onClick(View v) { nativeDealerZoom(-1); }
+        }), bp);
+        row.addView(Ui.button("🔍 +", false, new View.OnClickListener() {
+            public void onClick(View v) { nativeDealerZoom(1); }
+        }), bp);
+        row.addView(Ui.button("▶", false, new View.OnClickListener() {
+            public void onClick(View v) { dealerIdx = (dealerIdx + 1) % names.length; refresh.run(); }
+        }), bp);
+        row.addView(Ui.button("Купить", true, new View.OnClickListener() {
+            public void onClick(View v) {
+                closeDealer();
+                nativeDialogResponse(dialog, 1, dealerIdx, "");
+            }
+        }), bp);
+        row.addView(Ui.button("✕", false, new View.OnClickListener() {
+            public void onClick(View v) {
+                closeDealer();
+                nativeDialogResponse(dialog, 0, -1, "");
+            }
+        }), bp);
+        card.addView(row, Ui.lin(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(8)));
+        FrameLayout.LayoutParams lp = Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, 0);
+        lp.bottomMargin = Ui.dp(14);
+        dealerBar.addView(card, lp);
+        act.addContentView(dealerBar, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT));
+        refresh.run();
+    }
+
+    static void closeDealer() {
+        nativeDealerClose();
+        if (dealerBar != null) Ui.remove(dealerBar);
+        dealerBar = null;
+        dialogOpen = false;
+    }
+
     /** style: 0 message, 1 input, 2 list ("left\tright" rows), 3 password (SA-MP numbering) */
+    static long autoLoginAt;
+    static Button rememberBox;
+
+    static String pwKey() {
+        SharedPreferences p = prefs();
+        return "pw_" + p.getString("host", Defaults.HOST) + "_" + p.getString("nick", "");
+    }
+
     static void showServerDialog(final int id, final int style, String title, String text,
                                  String b1, String b2) {
+        // password dialog with a remembered password: answer it once by ourselves
+        if (style == 3) {
+            String saved = prefs().getString(pwKey(), "");
+            long now = System.currentTimeMillis();
+            boolean refused = autoLoginAt != 0 && now - autoLoginAt < 8000;  // asked again at once
+            autoLoginAt = 0;
+            if (refused) {
+                prefs().edit().remove(pwKey()).commit();
+            } else if (saved.length() > 0) {
+                autoLoginAt = now;
+                nativeDialogResponse(id, 1, -1, saved);
+                return;
+            }
+        }
         dialogOpen = true;
         final Ui.Panel panel = new Ui.Panel(title);
         final boolean[] done = {false};
@@ -404,6 +616,20 @@ public final class MP {
             if (style == 1 || style == 3)
                 input[0] = panel.field(null, "", style == 3 ? "Пароль" : "",
                     style == 3 ? Ui.PASSWORD_INPUT : Ui.TEXT_INPUT);
+            if (style == 3) {
+                final Button remember = Ui.button("☑  Запомнить пароль", false, null);
+                remember.setTag(Boolean.TRUE);
+                remember.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        boolean on = !Boolean.TRUE.equals(remember.getTag());
+                        remember.setTag(on);
+                        remember.setText((on ? "☑" : "☐") + "  Запомнить пароль");
+                    }
+                });
+                panel.body.addView(remember, Ui.lin(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(8)));
+                rememberBox = remember;
+            }
         }
         View.OnClickListener answer1 = new View.OnClickListener() {
             public void onClick(View v) {
@@ -411,7 +637,12 @@ public final class MP {
                 done[0] = true;
                 panel.close();
                 dialogOpen = false;
-                nativeDialogResponse(id, 1, -1, input[0] != null ? input[0].getText().toString() : "");
+                String txt = input[0] != null ? input[0].getText().toString() : "";
+                if (style == 3 && rememberBox != null && Boolean.TRUE.equals(rememberBox.getTag())
+                        && txt.length() > 0) {
+                    prefs().edit().putString(pwKey(), txt).commit();
+                }
+                nativeDialogResponse(id, 1, -1, txt);
             }
         };
         View.OnClickListener answer0 = new View.OnClickListener() {
@@ -470,8 +701,8 @@ public final class MP {
         final Ui.Panel panel = new Ui.Panel("GTA3MP — мультиплеер");
         panel.message("Статус: " + nativeStatus() + "\nВ той же Wi-Fi, что и ПК с сервером, укажите его локальный IP (192.168.x.x).");
         final EditText nick = panel.field("НИК", p.getString("nick", ""), "латиница, 3–23 символа", Ui.TEXT_INPUT);
-        final EditText host = panel.field("СЕРВЕР", p.getString("host", ""), "IP или домен", Ui.TEXT_INPUT);
-        final EditText port = panel.field("ПОРТ", String.valueOf(p.getInt("port", 7777)), "7777", Ui.NUMBER_INPUT);
+        final EditText host = panel.field("СЕРВЕР", p.getString("host", Defaults.HOST), "IP или домен", Ui.TEXT_INPUT);
+        final EditText port = panel.field("ПОРТ", String.valueOf(p.getInt("port", Defaults.PORT)), "7777", Ui.NUMBER_INPUT);
         final EditText spawn = panel.field("ПОЯВЛЕНИЕ: 1 — БОЛЬНИЦА, 2 — ПОЛИЦИЯ",
             String.valueOf(p.getInt("spawn", 1)), "1", Ui.NUMBER_INPUT);
         panel.button("Управление", false, new View.OnClickListener() {
@@ -566,6 +797,14 @@ public final class MP {
                 showControlsDialog();
             }
         });
+        final boolean invx = p.getInt("cam_invert_x", 0) == 1;
+        panel.row("↔  Инверсия по горизонтали\t" + (invx ? "вкл" : "выкл"), new View.OnClickListener() {
+            public void onClick(View v) {
+                p.edit().putInt("cam_invert_x", invx ? 0 : 1).commit();
+                panel.close();
+                showControlsDialog();
+            }
+        });
         panel.row("↕  Инверсия по вертикали\t" + (inv ? "вкл" : "выкл"), new View.OnClickListener() {
             public void onClick(View v) {
                 p.edit().putInt("cam_invert", inv ? 0 : 1).commit();
@@ -640,6 +879,15 @@ public final class MP {
         int w = (int) (Ui.screenW * 0.42f), h = (int) (Ui.screenH * 0.52f);
         act.addContentView(lookZone, Ui.at(w, h, Gravity.TOP | Gravity.LEFT,
             (int) (Ui.screenW * 0.38f), (int) (Ui.screenH * 0.14f)));
+        // the game targets an old SDK, where a second finger goes to the view the first
+        // one touched (the stick): split touches so you can run and look at once
+        try {
+            Object v = lookZone.getParent();
+            while (v instanceof ViewGroup) {
+                ((ViewGroup) v).setMotionEventSplittingEnabled(true);
+                v = ((ViewGroup) v).getParent();
+            }
+        } catch (Throwable t) { }
     }
 
     static boolean lookTouch(MotionEvent e) {
@@ -661,9 +909,11 @@ public final class MP {
             lookY = y;
             SharedPreferences p = prefs();
             float k = p.getFloat("cam_sens", 1f);
-            float inv = p.getInt("cam_invert", 0) == 1 ? -1f : 1f;
+            // 0.5.0 felt inverted on the device: the defaults are now the other way round
+            float sx = p.getInt("cam_invert_x", 0) == 1 ? 1f : -1f;
+            float sy = p.getInt("cam_invert", 0) == 1 ? 1f : -1f;
             // mouse units: ~180 degrees per 300 dp horizontally, ~90 degrees vertically
-            nativeLook(dx * 1.7f * k, dy * 0.5f * k * inv);
+            nativeLook(dx * 1.7f * k * sx, dy * 0.5f * k * sy);
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL
                 || (a == MotionEvent.ACTION_POINTER_UP && e.getPointerId(e.getActionIndex()) == lookPointer)) {
             lookPointer = -1;

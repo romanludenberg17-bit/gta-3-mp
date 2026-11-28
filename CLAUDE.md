@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.5.0** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
+UDP server. Current version **0.5.1** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
 skins shop, house interiors, roles, custom overlay UI, 3D markers, autostart, swipe camera).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
@@ -140,6 +140,18 @@ AOSP testkey into `tools/cache/` (git-ignored).
    by `DataMods` into `<files>/GTA3/data` (originals kept as `.orig`).
    `build.py --suffix RUS` builds from the Russian translated APK (libR1 sha in
    `KNOWN_LIBR1_RUS_SHA256`: same code, other .data).
+
+28. **0.5.1**: radar/map entity blips for remote peds (`CRadar::SetEntityBlip`, ped ref);
+   car view via GOT hooks `RwFrameUpdateObjects` (camera frame: TheCamera+0x7f0 -> RwCamera,
+   parent +8, modelling matrix +0x20) and `CDraw::SetFOV`; melee crosshair at
+   TheCamera+0x1a8 (CHairMult); split touches. Own cars (`RPC_S_SPAWN_CAR`, `make_car`) and the
+   showroom (`RPC_S_DEALER`: preview car + `SetCamPositionForFixedMode`/`TakeControlNoEntity`).
+   Lua: /give (console + admin), /tp /goto /ban /unban /heal /a, `/admin` panel, anticheat
+   (speed/teleport/health/damage), bans in data/bans.lua. PC-style pause menu overlay in Java
+   (`nativePauseMenu`, resume = `RequestFrontEndShutDown` from the menu hook), menu art from
+   `client/branding/menu_bg.jpg`. `--rus <apk>` puts only the translation (french.gxt slot,
+   fonts.txd, libR1 .data) into the user's APK. `client/server.txt` / `--server` = default server.
+   Windows: install_autostart.bat (scheduled task + hidden run + power settings), `-ddns url`.
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

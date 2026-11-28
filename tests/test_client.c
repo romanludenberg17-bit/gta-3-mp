@@ -249,7 +249,17 @@ static int f_cargen(float x, float y, float z, float a, int m, short c1, short c
     (void)x; (void)y; (void)z; (void)a; (void)m; (void)c1; (void)c2; (void)f; (void)al; (void)l; (void)mi; (void)ma;
     return fake_ngen++;
 }
-static int n_genon;
+static int n_genon, n_entblip, n_blipcol, n_fixedcam, n_takecontrol;
+static void f_fixedcam(void *c, const float *p, const float *u) { assert(c == fake_cam); (void)p; (void)u; n_fixedcam++; }
+static void f_takecontrol(void *c, const float *t, short sw, int who) { assert(c == fake_cam); (void)t; (void)sw; (void)who; n_takecontrol++; }
+static int f_entblip(int type, int handle, unsigned c, int disp)
+{
+    assert(type == BLIP_CHAR && disp == BLIP_DISPLAY_BLIP_ONLY && handle >= 0 && c <= 4);
+    n_entblip++;
+    return 0x20000 + n_entblip;
+}
+static void f_blipcol(int b, unsigned c) { (void)b; (void)c; n_blipcol++; }
+static int f_pedref(void *p) { return (int)(((uint8_t *)p - pool_entries) / STRIDE) << 8; }
 static void f_genon(void *g) { assert((uint8_t *)g >= fake_gens && (uint8_t *)g < fake_gens + sizeof fake_gens); n_genon++; }
 
 static void setup_fake_game(void)
@@ -362,6 +372,11 @@ static void setup_fake_game(void)
     G.CTheCarGenerators_CarGeneratorArray = fake_gens;
     G.CTheCarGenerators_NumOfCarGenerators = &fake_ngen;
     G.CCarGenerator_SwitchOn = f_genon;
+    G.CRadar_SetEntityBlip = f_entblip;
+    G.CCamera_SetCamPositionForFixedMode = f_fixedcam;
+    G.CCamera_TakeControlNoEntity = f_takecontrol;
+    G.CRadar_ChangeBlipColour = f_blipcol;
+    G.CPools_GetPedRef = f_pedref;
     G.FrontEndMenuManager = fake_menu;
     G.CMenuManager_DoSettingsBeforeStartingAGame = f_dosettings;
     G.CCamera_m_bUseMouse3rdPerson = &fake_mouse3rd;
@@ -700,7 +715,8 @@ int main(int argc, char **argv)
     pc(g_rp[id].ped);
     CHECK(n_pc == 1);
     CHECK(strstr(last_print, "RawBot (") != NULL && n_rect >= 2);   /* nametag + health bar */
-    printf("  spawn/sync/nametag: OK\n");
+    CHECK(n_entblip == 1 && g_rp[id].blip_ped == g_rp[id].ped);   /* on the radar and the map */
+    printf("  spawn/sync/nametag/radar blip: OK\n");
 
     /* game deletes the ped behind our back (e.g. save load) */
     pool_flags[((uint8_t *)g_rp[id].ped - pool_entries) / STRIDE] = (int8_t)0x80;
@@ -874,6 +890,53 @@ int main(int argc, char **argv)
         CHECK(n_veh_free >= 1 && !g_rp[id].veh);    /* the Driver left: its car is removed */
         CHECK(n_genon >= 10);                       /* parked cars registered at the free-roam start */
         printf("  vehicles, passenger seat, hits, kill credit, weapons, parked cars: OK\n");
+
+        /* own car from the server, then the showroom preview */
+        {
+            uint8_t b[64];
+            rpc_w w;
+            rpc_begin(&w, RPC_S_SPAWN_CAR);
+            rpc_u16(&w, 111);
+            rpc_f32(&w, 12); rpc_f32(&w, 20); rpc_f32(&w, 30); rpc_f32(&w, 90);
+            rpc_u8(&w, 3); rpc_u8(&w, 4); rpc_u8(&w, 1);
+            memcpy(b, w.buf, w.n);
+            rpcc_on_rpc(b, w.n);
+            int nv = n_veh_new;
+            run_frames(60);
+            CHECK(n_veh_new == nv + 1 && g_my_car && FLD(local_ped, OFF_PED_VEHICLE, void *) == g_my_car);
+            CHECK(FLD(g_my_car, OFF_VEH_DOORLOCK, int) == 1 && FLD(g_my_car, OFF_VEH_COLOUR, uint8_t) == 3);
+            FLD(local_ped, OFF_PED_VEHICLE, void *) = NULL;            /* got out */
+            FLD(local_ped, OFF_PED_INVEHICLE, uint8_t) = 0;
+            FLD(g_my_car, OFF_VEH_DRIVER, void *) = NULL;
+            rpcc_on_rpc(b, w.n);                                     /* called again: old one goes */
+            int nf = n_veh_free;
+            run_frames(60);
+            CHECK(n_veh_free == nf + 1 && g_my_car);
+
+            rpc_begin(&w, RPC_S_DEALER);
+            rpc_u16(&w, 90);
+            for (int i = 0; i < 7; i++) rpc_f32(&w, i == 2 ? 15.f : 5.f);
+            rpc_u8(&w, 2);
+            rpc_u16(&w, 100); rpc_i32(&w, 8000); rpc_str(&w, "Manana");
+            rpc_u16(&w, 119); rpc_i32(&w, 75000); rpc_str(&w, "Banshee");
+            rpcc_on_rpc(w.buf, w.n);
+            char ev[256];
+            int got = 0;
+            while (rpcc_poll_ui(ev, sizeof ev))
+                if (!strcmp(ev, "C\x1f" "90\x1fManana\x1f" "8000\x1f" "Banshee\x1f" "75000")) got = 1;
+            CHECK(got);
+            run_frames(60);
+            CHECK(g_dl.active && g_dl.veh && FLD(g_dl.veh, OFF_ENT_MODEL, int16_t) == 100 && n_fixedcam >= 1);
+            Java_com_gta3mp_MP_nativeDealerShow(NULL, NULL, 1);
+            Java_com_gta3mp_MP_nativeDealerZoom(NULL, NULL, 1);
+            run_frames(60);
+            CHECK(FLD(g_dl.veh, OFF_ENT_MODEL, int16_t) == 119 && n_fixedcam >= 2);
+            nf = n_veh_free;
+            Java_com_gta3mp_MP_nativeDealerClose(NULL, NULL);
+            run_frames(60);
+            CHECK(!g_dl.active && !g_dl.veh && n_veh_free == nf + 1);
+            printf("  own car + showroom preview: OK\n");
+        }
     }
 
     /* chat round trip through the server */

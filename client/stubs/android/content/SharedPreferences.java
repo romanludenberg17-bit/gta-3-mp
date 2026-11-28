@@ -8,6 +8,7 @@ public interface SharedPreferences {
         Editor putString(String k, String v);
         Editor putInt(String k, int v);
         Editor putFloat(String k, float v);
+        Editor remove(String k);
         boolean commit();
     }
 }

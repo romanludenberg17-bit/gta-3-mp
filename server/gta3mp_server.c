@@ -763,13 +763,30 @@ static sock_t open_server_socket(int port)
  *  - routers forget UPnP mappings (reboot, lease): renew it every 10 minutes;
  *  - a socket that keeps failing is replaced. */
 static int g_sock_errors;
+static char g_ddns_url[400];       /* -ddns: dynamic DNS update URL (e.g. DuckDNS), plain http */
+
+/* keep the server's name pointing at the current internet address */
+static void ddns_update(void)
+{
+    char body[256];
+    int st = net_http_get(g_ddns_url, body, sizeof body);
+    for (char *p = body; *p; p++)
+        if (*p == '\r' || *p == '\n')
+            *p = ' ';
+    logf_("DDNS update: HTTP %d %.60s", st, body);
+}
 
 static void net_maintain(uint64_t t, int port, int use_upnp)
 {
-    static uint64_t next_check, next_upnp;
+    static uint64_t next_check, next_upnp, next_ddns;
     if (!next_check) {
         next_check = t + 30000;
         next_upnp = t + 600000;
+        next_ddns = t;
+    }
+    if (g_ddns_url[0] && t >= next_ddns) {
+        next_ddns = t + 300000;
+        ddns_update();
     }
     int reopen = g_sock_errors > 200;
     if (t >= next_check) {
@@ -841,10 +858,14 @@ int main(int argc, char **argv)
             script_given = 1;
         } else if (!strcmp(argv[i], "-noscript")) {
             script = NULL;
+        } else if (!strcmp(argv[i], "-ddns") && i + 1 < argc) {
+            snprintf(g_ddns_url, sizeof g_ddns_url, "%s", argv[++i]);
+            if (!strncmp(g_ddns_url, "https://", 8))      /* our HTTP client is plain http */
+                memmove(g_ddns_url + 4, g_ddns_url + 5, strlen(g_ddns_url + 5) + 1);
         } else if (!strcmp(argv[i], "-bind") && i + 1 < argc) {
             snprintf(g_bind_ip, sizeof g_bind_ip, "%s", argv[++i]);
         } else {
-            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot] [-upnp] [-noip] [-bind ip]\n"
+            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot] [-upnp] [-noip] [-bind ip] [-ddns url]\n"
                     "          [-script path/main.lua | -noscript]\n",
                     argv[0]);
             return 1;
@@ -863,6 +884,8 @@ int main(int argc, char **argv)
         if (GetConsoleMode(in, &mode))
             SetConsoleMode(in, (mode & ~(DWORD)ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
     }
+    /* no idle sleep while the server runs (players would lose it) */
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
 #endif
     if (net_init() != 0) {
         fprintf(stderr, "network init failed\n");

@@ -368,6 +368,20 @@ void net_public_ip(char *out, int cap)
     free(resp);
 }
 
+int net_http_get(const char *url, char *body, int cap)
+{
+    char *resp = malloc(4096);
+    if (!resp)
+        return -1;
+    int st = http_request(url, "GET", NULL, NULL, resp, 4096, NULL, 0);
+    body[0] = 0;
+    const char *b = strstr(resp, "\r\n\r\n");
+    if (st > 0 && b)
+        snprintf(body, (size_t)cap, "%s", b + 4);
+    free(resp);
+    return st;
+}
+
 int net_ip_is_private(const char *ip)
 {
     unsigned a, b, c, d;

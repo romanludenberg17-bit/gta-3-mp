@@ -80,6 +80,13 @@ enum {
     RPC_S_HIT         = 12,  /* u8 attacker id, u8 weapon, f32 damage, u8 body piece */
     RPC_S_WEAPON      = 13,  /* u8 weapon, u16 ammo: give (adds ammo) */
     RPC_S_RESET_WEAPONS = 14,/* (empty) take all weapons */
+    RPC_S_SPAWN_CAR   = 15,  /* u16 model, f32 x, y, z (<= -99: find ground), heading (deg),
+                                u8 colour1, colour2, u8 flags (1 = put the player in):
+                                the player's own car (the previous one is removed) */
+    RPC_S_DEALER      = 16,  /* u16 dialog id, f32 car x, y, z, heading, f32 camera x, y, z,
+                                u8 n, n x (u16 model, i32 price, name\0); n = 0 closes.
+                                The client shows a 3D preview; the choice comes back as a
+                                dialog response (button 1 = buy, listitem = index) */
 };
 
 /* dialog styles (SA-MP compatible numbering) */

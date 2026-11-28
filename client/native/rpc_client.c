@@ -52,6 +52,28 @@ static int      g_hit_n;
 static struct { int weapon, ammo; } g_give[16];
 static int      g_give_n;
 static int      g_reset_weapons;
+static car_req  g_carreq;
+static int      g_carreq_pending;
+static dealer_req g_dealer;
+static int      g_dealer_pending;
+
+int rpcc_take_car_request(car_req *out)
+{
+    if (!g_carreq_pending)
+        return 0;
+    g_carreq_pending = 0;
+    *out = g_carreq;
+    return 1;
+}
+
+int rpcc_take_dealer(dealer_req *out)
+{
+    if (!g_dealer_pending)
+        return 0;
+    g_dealer_pending = 0;
+    *out = g_dealer;
+    return 1;
+}
 static int      g_skin_want = -1;     /* from the server */
 static int      g_skin_cur;           /* worn now (0 = the game's own Claude) */
 static void    *g_skin_ped;           /* ped g_skin_cur applies to */
@@ -202,6 +224,56 @@ void rpcc_on_rpc(const uint8_t *d, size_t len)
             g_give[g_give_n].ammo = a;
             g_give_n++;
         }
+        break;
+    }
+    case RPC_S_SPAWN_CAR: {
+        car_req c;
+        c.model = rpc_ru16(&r);
+        c.x = rpc_rf32(&r);
+        c.y = rpc_rf32(&r);
+        c.z = rpc_rf32(&r);
+        c.h = rpc_rf32(&r);
+        c.c1 = rpc_ru8(&r);
+        c.c2 = rpc_ru8(&r);
+        c.warp = rpc_ru8(&r);
+        if (!r.err) {
+            g_carreq = c;
+            g_carreq_pending = 1;
+        }
+        break;
+    }
+    case RPC_S_DEALER: {
+        dealer_req dl;
+        char ev[UI_LEN], num[24];
+        size_t n = 0;
+        ev[0] = 0;
+        memset(&dl, 0, sizeof dl);
+        dl.dialog = rpc_ru16(&r);
+        for (int i = 0; i < 4; i++)
+            dl.car[i] = rpc_rf32(&r);
+        for (int i = 0; i < 3; i++)
+            dl.cam[i] = rpc_rf32(&r);
+        int cnt = rpc_ru8(&r);
+        field(ev, sizeof ev, &n, "C");
+        snprintf(num, sizeof num, "%d", dl.dialog);
+        field(ev, sizeof ev, &n, num);
+        for (int i = 0; i < cnt && !r.err; i++) {
+            int model = rpc_ru16(&r);
+            int price = rpc_ri32(&r);
+            const char *name = rpc_rstr(&r);
+            if (i < DEALER_MAX) {
+                dl.model[dl.n++] = model;
+                field(ev, sizeof ev, &n, name);
+                snprintf(num, sizeof num, "%d", price);
+                field(ev, sizeof ev, &n, num);
+            }
+        }
+        if (r.err)
+            break;
+        g_dealer = dl;
+        g_dealer_pending = 1;
+        if (dl.n > 0)
+            ui_push(ev);                     /* Java: the showroom panel */
         break;
     }
     case RPC_S_RESET_WEAPONS:

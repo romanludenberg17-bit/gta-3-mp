@@ -11,6 +11,9 @@ rem 1 = добавить тестового бота TestBot (бегает во�
 set "BOT=0"
 rem 1 = автоматически открыть порт на роутере (UPnP)
 set "UPNP=1"
+rem Постоянный адрес для всех игроков (см. README.txt): ссылка обновления DuckDNS, например
+rem http://www.duckdns.org/update?domains=gta3mp-rommy^&token=ВАШ-ТОКЕН^&ip=
+set "DDNS_URL="
 rem ========================================================
 
 title GTA3MP Server - UDP %PORT%
@@ -42,6 +45,10 @@ if errorlevel 1 (
 set "ARGS=-p %PORT% -n "%SERVER_NAME%" -m %MAX_PLAYERS%"
 if "%BOT%"=="1" set "ARGS=%ARGS% -bot"
 if "%UPNP%"=="1" set "ARGS=%ARGS% -upnp"
+if not "%DDNS_URL%"=="" set ARGS=%ARGS% -ddns "%DDNS_URL%"
+
+rem --- background mode (autostart): no window, log to server.log, restart always ---
+if /i "%~1"=="background" goto background
 
 :run
 gta3mp-server.exe %ARGS%
@@ -56,3 +63,12 @@ goto run
 echo.
 echo Сервер остановлен.
 pause
+exit /b 0
+
+:background
+:bgloop
+echo ===== %DATE% %TIME% start >> server.log
+gta3mp-server.exe %ARGS% -noip < nul >> server.log 2>&1
+echo ===== %DATE% %TIME% stopped, code %ERRORLEVEL%, restart in 5 s >> server.log
+timeout /t 5 /nobreak >nul
+goto bgloop

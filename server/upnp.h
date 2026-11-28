@@ -27,5 +27,7 @@ void net_public_ip(char *out, int cap);
 
 /* 1 if the IPv4 address is private / CGNAT (not reachable from the internet). */
 int  net_ip_is_private(const char *ip);
+/* plain-HTTP GET; returns the status (or < 0), the body in `body` */
+int  net_http_get(const char *url, char *body, int cap);
 
 #endif

@@ -30,6 +30,16 @@ void rpcc_dialog_response(int id, int button, int item, const char *text);
 int  rpcc_local_skin(void);
 /* global marker the player stands in (-1 = none) and its "Действие" button */
 int  rpcc_marker_prompt(void);
+/* own car / showroom requests (RPC_S_SPAWN_CAR, RPC_S_DEALER), taken on the game thread */
+typedef struct { int model; float x, y, z, h; int c1, c2, warp; } car_req;
+#define DEALER_MAX 60
+typedef struct {
+    int   dialog, n;
+    float car[4], cam[3];
+    int   model[DEALER_MAX];
+} dealer_req;
+int  rpcc_take_car_request(car_req *out);
+int  rpcc_take_dealer(dealer_req *out);    /* 1 = open (n > 0) or close (n == 0) */
 /* implemented in main.c */
 #include "../../shared/reliable.h"
 void mp_apply_hit(void *ped, int attacker, int weapon, float dmg, int piece);

@@ -98,6 +98,32 @@ local M_DROP, M_DROP_N = 350, 40          -- death drops (pickups), global 350..
 local MARKER_AUTO = 4                     -- protocol MARKER_FLAG_AUTO
 local drops = {}                          -- [slot] = { money, weapons = {{w, a}}, until_ms }
 local drop_take, show_top                 -- defined in the DM section
+local M_DEALER = 60
+
+-- ======================================================================
+-- cars: the showroom (3D preview on the client) and personal cars
+-- ======================================================================
+local DEALER = {
+    -- the showroom marker (action button), where the preview car stands and the camera
+    marker = { 1157.0, -614.0, -100 },
+    car    = { 1150.0, -626.0, -100, 30.0 },
+    cam    = { 1157.0, -619.0, 16.5 },
+    exit   = { 1160.0, -626.0, -100, 90.0 },     -- a bought car appears here
+    max_cars = 5,
+}
+local CARS = {          -- model, price, name (GTA III vehicle ids)
+    { 100, 8000, "Manana" }, { 102, 9000, "Blista" }, { 109, 11000, "Esperanto" },
+    { 94, 12000, "Perennial" }, { 108, 12000, "Moonbeam" }, { 111, 15000, "Kuruma" },
+    { 112, 16000, "Bobcat" }, { 91, 18000, "Idaho" }, { 129, 22000, "Stallion" },
+    { 95, 25000, "Sentinel" }, { 134, 32000, "Mafia Sentinel" }, { 90, 35000, "Landstalker" },
+    { 96, 40000, "Patriot" }, { 114, 45000, "BF Injection" }, { 99, 60000, "Stretch" },
+    { 119, 75000, "Banshee" }, { 92, 85000, "Stinger" }, { 105, 110000, "Cheetah" },
+    { 101, 150000, "Infernus" },
+}
+local CAR_NAMES = {}
+for _, c in ipairs(CARS) do CAR_NAMES[c[1]] = c[3] end
+CAR_NAMES[116] = "Police"; CAR_NAMES[110] = "Taxi"; CAR_NAMES[128] = "Cabbie"; CAR_NAMES[122] = "Rhino"
+local function car_name(m) return CAR_NAMES[m] or ("Машина #" .. m) end
 
 local WEAPON_NAMES = { [0] = "кулаки", "бита", "пистолет", "узи", "дробовик", "АК-47", "М16",
     "снайперка", "гранатомёт", "огнемёт", "молотов", "граната", "детонатор",
@@ -108,7 +134,7 @@ local D = {
     LOGIN = 1, REGISTER = 2, MENU = 10, STATS = 11, HELP = 12,
     HOUSE_BUY = 20, HOUSE_MENU = 21, BIZ_BUY = 30, BIZ_MENU = 31, BIZ_SHOP = 32,
     GANG_JOIN = 40, GANG_MENU = 41, GANG_DEPOSIT = 42, GANG_WITHDRAW = 43,
-    JOB = 50, SPAWN = 60, NONE = 99,
+    JOB = 50, SPAWN = 60, NONE = 99, DEALER = 90, MYCARS = 91, ADMIN = 92, ADMIN_ACT = 93,
     SKIN_SHOP = 70, SKIN_BUY = 71, WARDROBE = 72, SKIN_CAT = 73, GPS = 80, GPS_LIST = 81,
     HOUSE_GUEST = 22, HOUSE_INSIDE = 23,
 }
@@ -207,6 +233,7 @@ local function create_markers()
     for i in ipairs(houses) do house_marker(i) end
     for i in ipairs(businesses) do biz_marker(i) end
     for i, g in ipairs(GANGS) do CreateMarker(M_GANG + i, g.x, g.y, g.z, 2.0, 0, 0, 0) end
+    CreateMarker(M_DEALER, DEALER.marker[1], DEALER.marker[2], DEALER.marker[3], 2.0, 2, 0, 0)
 end
 
 -- ======================================================================
@@ -699,6 +726,89 @@ end
 -- ======================================================================
 -- menus
 -- ======================================================================
+local function add_car(a, model)
+    a.cars = a.cars or {}
+    if #a.cars >= DEALER.max_cars then return false end
+    a.cars[#a.cars + 1] = { model = model, c1 = math.random(0, 60), c2 = math.random(0, 60) }
+    util.dirty("accounts")
+    return true
+end
+
+local function summon_car(id, idx)
+    local a = acc(id)
+    local c = a and a.cars and a.cars[idx]
+    if not c then return end
+    local x, y, z = GetPlayerPos(id)
+    if not x then return end
+    if P[id].inside then return util.err(id, "Выйдите из дома") end
+    SpawnPlayerCar(id, c.model, x + 3.0, y + 3.0, z, 0, c.c1, c.c2, false)
+    util.info(id, car_name(c.model) .. " подана рядом с вами")
+end
+
+function show_my_cars(id)
+    local a = acc(id)
+    local rows = {}
+    for i, c in ipairs(a.cars or {}) do rows[#rows + 1] = "🚗  " .. car_name(c.model) .. "\tвызвать" end
+    if #rows == 0 then
+        return ShowPlayerDialog(id, D.NONE, 0, "Мои машины",
+            "У вас нет машин.\nАвтосалон: синяя метка у больницы Портленда (GPS → Автосалон).", "OK", "")
+    end
+    ShowPlayerDialog(id, D.MYCARS, 2, "Мои машины (" .. #rows .. "/" .. DEALER.max_cars .. ")",
+        table.concat(rows, "\n"), "Вызвать", "Закрыть")
+end
+
+local function open_dealer(id)
+    ShowCarDealer(id, D.DEALER, DEALER.car, DEALER.cam, CARS)
+end
+
+local function dealer_buy(id, idx)
+    local a = acc(id)
+    local c = CARS[idx + 1]
+    if not c then return end
+    if #(a.cars or {}) >= DEALER.max_cars then
+        return util.err(id, "Максимум " .. DEALER.max_cars .. " машин. Продайте старую через /sellcar")
+    end
+    if not can_pay(id, c[2]) then return end
+    give_money(id, -c[2])
+    add_car(a, c[1])
+    local car = a.cars[#a.cars]
+    SpawnPlayerCar(id, c[1], DEALER.exit[1], DEALER.exit[2], DEALER.exit[3], DEALER.exit[4], car.c1, car.c2, true)
+    GameText(id, "Покупка: " .. c[3], 3000, 0)
+    util.msg(id, C.GREEN, "Вы купили " .. c[3] .. " за " .. util.money(c[2]) .. ". Вызвать: /menu → Мои машины")
+end
+
+-- /give from the server console or by an admin: money or a car
+local function give(target, what, amount, by)
+    local a = acc(target)
+    if not a then return "игрок не в игре" end
+    if what == "money" or what == "деньги" then
+        local n = tonumber(amount)
+        if not n then return "сумма?" end
+        give_money(target, math.floor(n))
+        util.msg(target, C.GREEN, "Вам выдано " .. util.money(math.floor(n)) .. " (" .. by .. ")")
+        return "выдано " .. util.money(math.floor(n)) .. " игроку " .. a.name
+    elseif what == "car" or what == "машину" then
+        local m = tonumber(amount)
+        if not m then
+            for _, c in ipairs(CARS) do if c[3]:lower() == tostring(amount):lower() then m = c[1] end end
+        end
+        if not m or m < 90 or m > 150 then return "модель 90..150 или название из салона" end
+        if not add_car(a, m) then return "у игрока уже " .. DEALER.max_cars .. " машин" end
+        local car = a.cars[#a.cars]
+        local x, y, z = GetPlayerPos(target)
+        if x then SpawnPlayerCar(target, m, x + 3, y + 3, z, 0, car.c1, car.c2, false) end
+        util.msg(target, C.GREEN, "Вам подарена машина " .. car_name(m) .. " (" .. by .. ")")
+        return "выдана " .. car_name(m) .. " игроку " .. a.name
+    end
+    return "give <ник|id> money <сумма> | give <ник|id> car <модель|название>"
+end
+
+local function find_player(s)
+    local n = tonumber(s)
+    if n and acc(n) then return n end
+    for id, p in pairs(P) do if p.logged and p.name:lower() == tostring(s):lower() then return id end end
+end
+
 local function kd(a)
     local k, d = a.kills or 0, a.deaths or 0
     return string.format("%d / %d (K/D %.2f)", k, d, d > 0 and k / d or k)
@@ -719,6 +829,7 @@ end
 
 local HELP = [[Основное:
 /menu — меню игрока   /stats — статистика   /top — топ убийц
+/car — мои машины (вызвать)   /sellcar — продать машину
 /pay [id] [сумма] — передать деньги
 /me [действие]   /b [текст] — OOC-чат
 /f [текст] — чат банды   /gang — инфо о банде
@@ -755,6 +866,7 @@ local function show_menu(id)
         "📦  Работа курьером\t" .. (P[id].delivery and "на смене" or "—"),
         "📍  Место появления\t" .. (SPAWN_NAMES[a.spawn or "hospital"] or "больница"),
         "❓  Помощь\t",
+        "🚗  Мои машины\t" .. #(a.cars or {}),
     }
     ShowPlayerDialog(id, D.MENU, 2, "Меню игрока", table.concat(items, "\n"), "Выбрать", "Закрыть")
 end
@@ -770,7 +882,7 @@ end
 local function show_gps(id)
     ShowPlayerDialog(id, D.GPS, 2, "🧭 GPS-навигатор",
         "🏠  Дома на продажу\n💼  Бизнесы и магазины\n👥  Штабы банд\n📦  Работа курьером\t" .. "Трентон" ..
-        "\n🏥  Больница\n🚓  Полицейский участок\n❌  Убрать метку", "Выбрать", "Закрыть")
+        "\n🏥  Больница\n🚓  Полицейский участок\n🚗  Автосалон\t" .. #CARS .. " моделей\n❌  Убрать метку", "Выбрать", "Закрыть")
 end
 
 local function show_gps_list(id, cat)
@@ -808,6 +920,23 @@ cmds.help = function(id) ShowPlayerDialog(id, D.HELP, 0, "Помощь", HELP, "
 cmds.menu = show_menu
 cmds.stats = show_stats
 cmds.top = function(id) show_top(id) end
+cmds.car = function(id) show_my_cars(id) end
+cmds.cars = cmds.car
+cmds.sellcar = function(id, args)
+    local a = acc(id)
+    local n = tonumber(args[1])
+    if not n or not a.cars or not a.cars[n] then
+        local rows = {}
+        for i, c in ipairs(a.cars or {}) do rows[#rows + 1] = i .. ". " .. car_name(c.model) end
+        return util.info(id, "/sellcar [номер] — продать за половину цены. " .. table.concat(rows, ", "))
+    end
+    local c = table.remove(a.cars, n)
+    local price = 2000
+    for _, d in ipairs(CARS) do if d[1] == c.model then price = d[2] end end
+    give_money(id, math.floor(price / 2))
+    util.dirty("accounts")
+    util.msg(id, C.GREEN, car_name(c.model) .. " продана за " .. util.money(math.floor(price / 2)))
+end
 cmds.spawn = show_spawn
 cmds.gang = gang_info
 cmds.me = function(id, args, raw)
@@ -842,8 +971,10 @@ cmds.gps = function(id) show_gps(id) end
 
 admin_cmds.ahelp = { 1, function(id)
     ShowPlayerDialog(id, D.NONE, 0, "Команды администратора",
-        "1: /goto [id]  /gethere [id]  /kick [id] [причина]  /tp [x] [y] [z]  /pos\n"
-        .. "2: /givemoney [id] [сумма]  /setmoney [id] [сумма]  /sethp [id] [hp]\n"
+        "1: /admin — панель  /tp [ник] — к себе  /goto [ник]  /kick [id] [причина]  /heal [ник]\n"
+        .. "   /a [текст] — чат админов  /tp [x] [y] [z]  /pos\n"
+        .. "2: /ban [ник] [причина]  /unban [ник]  /give [ник] money|car [сумма|модель]\n"
+        .. "   /givemoney [id] [сумма]  /setmoney [id] [сумма]  /sethp [id] [hp]\n"
         .. "3: /addhouse [цена] [название]  /addbiz [тип] [цена] [название]\n"
         .. "    /setleader [id] [банда 1-3]  /makeadmin [id] [уровень]  /payday  /save\n"
         .. "Типы бизнеса: club food spray ammo bomb", "OK", "")
@@ -853,22 +984,158 @@ admin_cmds.pos = { 1, function(id)
     if x then util.info(id, string.format("Позиция: %.2f %.2f %.2f", x, y, z)) end
 end }
 admin_cmds["goto"] = { 1, function(id, args)
-    local t = tonumber(args[1])
+    local t = find_player(args[1] or "")
     local x, y, z = GetPlayerPos(t or -1)
-    if not x then return util.err(id, "/goto [id]") end
+    if not x then return util.err(id, "/goto [ник|id]") end
     SetPlayerPos(id, x + 1, y, z, 0)
 end }
-admin_cmds.gethere = { 1, function(id, args)
-    local t = tonumber(args[1])
+local function bring(id, t)
     local x, y, z = GetPlayerPos(id)
-    if not t or not acc(t) or not x then return util.err(id, "/gethere [id]") end
-    SetPlayerPos(t, x + 1, y, z, 0)
-end }
+    if not t or not acc(t) or not x then return util.err(id, "Игрок не найден") end
+    SetPlayerPos(t, x + 1.5, y, z, 0)
+    util.msg(t, C.YELLOW, "Администратор " .. acc(id).name .. " телепортировал вас к себе")
+    util.info(id, acc(t).name .. " телепортирован к вам")
+end
+admin_cmds.gethere = { 1, function(id, args) bring(id, find_player(args[1] or "")) end }
 admin_cmds.tp = { 1, function(id, args)
+    -- /tp [ник|id] - the player to me;  /tp [x] [y] [z] - me to the coordinates
     local x, y, z = tonumber(args[1]), tonumber(args[2]), tonumber(args[3])
-    if not x or not y then return util.err(id, "/tp [x] [y] [z]") end
-    SetPlayerPos(id, x, y, z or -100, 0)
+    if x and y then return SetPlayerPos(id, x, y, z or -100, 0) end
+    if not args[1] then return util.err(id, "/tp [ник|id] — к себе, /tp [x] [y] [z]") end
+    bring(id, find_player(args[1]))
 end }
+
+-- bans: by account name and by IP, kept in data/bans.lua
+local bans = util.load("bans", {})
+util.store("bans", bans)
+
+local function ban(by, t, reason)
+    local a = acc(t)
+    local name = a and a.name or GetPlayerName(t)
+    bans[#bans + 1] = { name = name, ip = GetPlayerIP(t), reason = reason, by = by, t = os.time() }
+    util.dirty("bans")
+    SendClientMessageToAll(C.RED, name .. " забанен (" .. by .. "). " .. reason)
+    Kick(t, "Бан: " .. reason)
+end
+
+local function is_banned(id)
+    local name, ip = GetPlayerName(id):lower(), GetPlayerIP(id)
+    for _, b in ipairs(bans) do
+        if b.name:lower() == name or (b.ip and b.ip == ip and ip ~= "127.0.0.1") then return b end
+    end
+end
+
+admin_cmds.ban = { 2, function(id, args, raw)
+    local t = find_player(args[1] or "")
+    if not t then return util.err(id, "/ban [ник|id] [причина]") end
+    if (acc(t) and (acc(t).admin or 0) >= (acc(id).admin or 0)) then return util.err(id, "Нельзя забанить старшего администратора") end
+    local reason = raw:gsub("^%S+%s*", "")
+    ban(acc(id).name, t, reason ~= "" and reason or "нарушение правил")
+end }
+admin_cmds.unban = { 2, function(id, args)
+    local name = (args[1] or ""):lower()
+    for i = #bans, 1, -1 do
+        if bans[i].name:lower() == name then
+            table.remove(bans, i)
+            util.dirty("bans")
+            return util.info(id, args[1] .. " разбанен")
+        end
+    end
+    util.err(id, "/unban [ник] — не найден в банах")
+end }
+admin_cmds.heal = { 1, function(id, args)
+    local t = find_player(args[1] or "") or id
+    SetPlayerHealth(t, 100, 100)
+    util.info(id, (acc(t) and acc(t).name or "?") .. " вылечен")
+end }
+admin_cmds.a = { 1, function(id, args, raw)
+    for pid, p in pairs(P) do
+        if p.logged and (p.acc.admin or 0) > 0 then
+            util.msg(pid, 0xFF8080FF, "[A] " .. acc(id).name .. ": " .. raw)
+        end
+    end
+end }
+
+-- ======================================================================
+-- anticheat (server side: the server sees every position, health and hit)
+-- ======================================================================
+local AC = { foot_speed = 16, car_speed = 75, kick_after = 4, window_ms = 60000 }
+local MAX_DMG = { [0] = 15, 30, 40, 35, 200, 50, 60, 200, 300, 50, 300, 300, 300, [17] = 300, [18] = 40 }
+
+local function ac_flag(id, what)
+    local p = P[id]
+    if not p or not p.logged or (p.acc.admin or 0) > 0 then return end
+    local now = GetTickCount()
+    p.ac_hits = p.ac_hits or {}
+    p.ac_hits[#p.ac_hits + 1] = now
+    while p.ac_hits[1] and now - p.ac_hits[1] > AC.window_ms do table.remove(p.ac_hits, 1) end
+    print("[anticheat] " .. p.name .. ": " .. what)
+    if not p.ac_said or now - p.ac_said > 5000 then
+        p.ac_said = now
+        for pid, q in pairs(P) do
+            if q.logged and (q.acc.admin or 0) > 0 then
+                util.msg(pid, 0xFF8040FF, "⚠ Античит: " .. p.name .. " (" .. id .. ") — " .. what)
+            end
+        end
+    end
+    if #p.ac_hits >= AC.kick_after then
+        SendClientMessageToAll(C.RED, p.name .. " кикнут античитом (" .. what .. ")")
+        Kick(id, "Античит: " .. what)
+    end
+end
+
+-- server teleports / heals are expected: skip the checks for a moment
+local real_SetPlayerPos, real_SetPlayerHealth = SetPlayerPos, SetPlayerHealth
+function SetPlayerPos(id, ...)
+    if P[id] then P[id].ac_skip = GetTickCount() + 6000 end
+    return real_SetPlayerPos(id, ...)
+end
+function SetPlayerHealth(id, ...)
+    if P[id] then P[id].ac_heal = GetTickCount() + 3000 end
+    return real_SetPlayerHealth(id, ...)
+end
+
+local function anticheat_tick()
+    local now = GetTickCount()
+    for id, p in pairs(P) do
+        local x, y, z = GetPlayerPos(id)
+        if p.logged and x then
+            local last = p.ac_last
+            p.ac_last = { x, y, now }
+            local skip = (p.ac_skip or 0) > now or p.inside
+            if last and not skip and now > last[3] then
+                local dt = (now - last[3]) / 1000
+                local d = math.sqrt((x - last[1]) ^ 2 + (y - last[2]) ^ 2)
+                local car = GetPlayerVehicle(id) ~= 0
+                local limit = car and AC.car_speed or AC.foot_speed
+                if d > 300 then ac_flag(id, string.format("телепорт %.0f м", d))
+                elseif d / dt > limit * 1.5 then ac_flag(id, string.format("скорость %.0f м/с", d / dt)) end
+            end
+            local hp, ar = GetPlayerHealth(id)
+            if hp and (p.ac_heal or 0) < now and (hp > 105 or ar > 105) then
+                ac_flag(id, "здоровье " .. hp .. " / броня " .. ar)
+            end
+        end
+    end
+end
+
+-- the admin panel: a small list menu (Java shows a 🛡 button for admins)
+local function admin_panel(id)
+    local rows, ids = {}, {}
+    for pid, p in pairs(P) do
+        if p.logged then
+            ids[#ids + 1] = pid
+            local hp = GetPlayerHealth(pid) or 0
+            rows[#rows + 1] = string.format("%d. %s\t%s  ❤%d", pid, p.name, util.money(p.acc.money), hp)
+        end
+    end
+    P[id].admin_ids = ids
+    ShowPlayerDialog(id, D.ADMIN, 2, "🛡 Админ-панель: игроки (" .. #rows .. ")", table.concat(rows, "\n"),
+        "Выбрать", "Закрыть")
+end
+local ADMIN_ACTIONS = { "📍 Телепортировать ко мне", "🚀 Телепорт к игроку", "❤ Вылечить",
+    "💰 Выдать $10 000", "👢 Кикнуть", "⛔ Забанить" }
+admin_cmds.admin = { 1, function(id) admin_panel(id) end }
 admin_cmds.kick = { 1, function(id, args, raw)
     local t = tonumber(args[1])
     if not t or not IsPlayerConnected(t) then return util.err(id, "/kick [id] [причина]") end
@@ -881,6 +1148,11 @@ admin_cmds.givemoney = { 2, function(id, args)
     if not t or not n or not acc(t) then return util.err(id, "/givemoney [id] [сумма]") end
     give_money(t, n)
     util.info(id, "Выдано " .. util.money(n) .. " игроку " .. acc(t).name)
+end }
+admin_cmds.give = { 2, function(id, args)
+    local t = find_player(args[1])
+    if not t then return util.err(id, "/give [id|ник] money [сумма] | /give [id|ник] car [модель|название]") end
+    util.info(id, give(t, args[2], args[3], acc(id).name))
 end }
 admin_cmds.setmoney = { 2, function(id, args)
     local t, n = tonumber(args[1]), tonumber(args[2])
@@ -948,6 +1220,7 @@ function OnGameModeInit()
         util.dirty("accounts")
     end)
     util.every(5000, function() util.flush(false) end)
+    util.every(1000, anticheat_tick)
     util.every(5000, function()
         local now = GetTickCount()
         for slot, d in pairs(drops) do
@@ -963,6 +1236,11 @@ function OnTick(ms) util.tick(ms) end
 
 function OnPlayerConnect(id)
     if IsPlayerBot(id) then return end
+    local b = is_banned(id)
+    if b then
+        print("banned player tried to join: " .. GetPlayerName(id))
+        return Kick(id, "Вы забанены: " .. (b.reason or ""))
+    end
     P[id] = { name = GetPlayerName(id), logged = false, tries = 0 }
     util.msg(id, C.WHITE, "Добро пожаловать на GTA3MP Role Play!")
     show_login(id)
@@ -1043,6 +1321,32 @@ function OnDialogResponse(id, dialog, response, item, input)
     end
     local a = p.acc
 
+    if dialog == D.ADMIN then
+        local t = response and p.admin_ids and p.admin_ids[item + 1]
+        if not t then return end
+        p.admin_target = t
+        return ShowPlayerDialog(id, D.ADMIN_ACT, 2, "🛡 " .. (P[t] and P[t].name or "?"),
+            table.concat(ADMIN_ACTIONS, "\n"), "OK", "Назад")
+    elseif dialog == D.ADMIN_ACT then
+        if not response then return admin_panel(id) end
+        local t = p.admin_target
+        if not t or not acc(t) or (acc(id).admin or 0) < 1 then return end
+        local lvl = acc(id).admin or 0
+        if item == 0 then bring(id, t)
+        elseif item == 1 then local x, y, z = GetPlayerPos(t); if x then SetPlayerPos(id, x + 1, y, z, 0) end
+        elseif item == 2 then SetPlayerHealth(t, 100, 100); util.info(id, "Вылечен")
+        elseif item == 3 and lvl >= 2 then util.info(id, give(t, "money", 10000, acc(id).name))
+        elseif item == 4 then SendClientMessageToAll(C.RED, acc(t).name .. " кикнут администратором"); Kick(t, "Kicked")
+        elseif item == 5 and lvl >= 2 and (acc(t).admin or 0) < lvl then ban(acc(id).name, t, "админ-панель")
+        else util.err(id, "Недостаточно прав") end
+        return
+    elseif dialog == D.DEALER then
+        if response and item >= 0 then dealer_buy(id, item) end
+        return
+    elseif dialog == D.MYCARS then
+        if response then summon_car(id, item + 1) end
+        return
+    end
     if dialog == D.MENU then
         if item == 0 then show_stats(id)
         elseif item == 1 then show_gps(id)
@@ -1061,12 +1365,14 @@ function OnDialogResponse(id, dialog, response, item, input)
             else gps_set(id, "Работа курьером", JOB.x, JOB.y, JOB.z) end
         elseif item == 7 then show_spawn(id)
         elseif item == 8 then cmds.help(id)
+        elseif item == 9 then show_my_cars(id)
         end
     elseif dialog == D.GPS then
         if item <= 2 then show_gps_list(id, item)
         elseif item == 3 then gps_set(id, "Работа курьером", JOB.x, JOB.y, JOB.z)
         elseif item == 4 then gps_set(id, "Больница", CFG.spawn.x, CFG.spawn.y, CFG.spawn.z)
         elseif item == 5 then gps_set(id, "Полицейский участок", 1143.88, -675.19, -100)
+        elseif item == 6 then gps_set(id, "Автосалон", DEALER.marker[1], DEALER.marker[2], DEALER.marker[3])
         else RemovePlayerMarker(id, M_GPS); p.gps = nil; util.info(id, "Метка убрана") end
     elseif dialog == D.GPS_LIST then
         local it = p.gps_items and p.gps_items[item + 1]
@@ -1207,6 +1513,7 @@ end
 function OnPlayerEnterMarker(id, m)
     if not acc(id) then return end
     if m >= M_DROP and m < M_DROP + M_DROP_N then drop_take(id, m - M_DROP)
+    elseif m == M_DEALER then open_dealer(id)
     elseif m == M_JOB then job_menu(id)
     elseif m == M_DELIVERY then if P[id].delivery then job_delivered(id) end
     elseif m == M_INT_EXIT then leave_house(id, true)
@@ -1255,6 +1562,10 @@ end
 
 function OnPlayerDamage(victim, attacker, weapon, amount)
     if not acc(victim) or not acc(attacker) then return false end   -- not logged in yet
+    if amount > (MAX_DMG[weapon] or 300) * 1.5 then
+        ac_flag(attacker, string.format("урон %.0f (оружие %d)", amount, weapon))
+        return false
+    end
     if P[victim].inside or P[attacker].inside then return false end  -- no fights in interiors
     return true
 end
@@ -1262,6 +1573,7 @@ end
 function OnPlayerDeath(id, killer, weapon)
     local a = acc(id)
     if not a then return end
+    P[id].ac_skip = GetTickCount() + 25000      -- the respawn moves the player across the map
     a.deaths = (a.deaths or 0) + 1
     -- the drop: 10% of the money and half of the ammo of every weapon
     local x, y, z = GetPlayerPos(id)
@@ -1314,6 +1626,7 @@ end
 
 function OnPlayerSpawn(id)
     if not acc(id) then return end
+    P[id].ac_skip = GetTickCount() + 6000
     leave_house(id, false)
     SetPlayerMoney(id, acc(id).money)
     SetPlayerSkin(id, acc(id).skin or 1)
@@ -1329,6 +1642,23 @@ function OnConsoleCommand(line)
         util.dirty("accounts")
         for id, p in pairs(P) do if p.name == a1 then util.msg(id, C.YELLOW, "Вы назначены администратором " .. acct.admin .. " уровня") end end
         print(a1 .. " is now admin level " .. acct.admin)
+        return true
+    elseif cmd == "ban" or cmd == "unban" then
+        if cmd == "ban" then
+            local t = find_player(a1)
+            if not t then print("ban <nick|id> (player must be online)") return true end
+            ban("сервер", t, a2 ~= "" and a2 or "нарушение правил")
+        else
+            for i = #bans, 1, -1 do if bans[i].name:lower() == a1:lower() then table.remove(bans, i) end end
+            util.dirty("bans")
+            print(a1 .. " unbanned")
+        end
+        return true
+    elseif cmd == "give" then
+        local t, what, amount = line:match("^/?%S+%s+(%S+)%s+(%S+)%s+(.+)$")
+        local target = t and find_player(t)
+        if not target then print("give <nick|id> money <amount> | give <nick|id> car <model|name> (player must be online)") return true end
+        print(give(target, what, amount, "сервер"))
         return true
     elseif cmd == "payday" then
         payday()

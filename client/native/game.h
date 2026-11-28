@@ -93,6 +93,8 @@ static inline void ent_set_status(void *e, int st)
 #define OFF_CCAM_FOV       0xb0   /* Process_FollowPedWithMouse: str 70.0,[x19,#0xb0] */
 #define OFF_CCAM_FRONT     0x140  /* Process_Cam_On_A_String: Front, then Source, ..., Up +0x164 */
 #define OFF_CCAM_SOURCE    0x14c
+#define OFF_CAMERA_RWCAMERA 0x7f0  /* CCamera::SetRwCamera: str x1,[x19,#0x7f0] */
+#define RWFRAME_MODELLING  0x20   /* CCamera::Process copies its matrix to [frame,#0x20..] */
 #define CAM_MODE_BEHINDCAR 3      /* jump table in CCam::Process */
 #define CAM_MODE_FOLLOWPED 4
 #define CAM_MODE_STRING    18
@@ -163,6 +165,11 @@ typedef struct {
 
     /* ---- vehicles / combat (0.5.0) ---- */
     void  *(*CVehicle_new)(unsigned long);
+    void   (*CCamera_SetCamPositionForFixedMode)(void *cam, const float *pos, const float *up);
+    void   (*CCamera_TakeControlNoEntity)(void *cam, const float *target, short sw, int who);
+    int    (*CRadar_SetEntityBlip)(int type, int handle, unsigned color, int display);
+    void   (*CRadar_ChangeBlipColour)(int blip, unsigned color);
+    int    (*CPools_GetPedRef)(void *ped);
     void   (*CAutomobile_ctor)(void *self, int model, uint8_t createdBy);
     void   (*CBoat_ctor)(void *self, int model, uint8_t createdBy);
     void   (*CAutomobile_BlowUpCar)(void *self, void *culprit);
@@ -298,11 +305,14 @@ static inline int game_give_weapon(void *ped, int type, unsigned ammo, int selec
 /* CCam::Process_FollowPedWithMouse: ldr s3,[TheCamera,#0x1a0]; ldr s6,[TheCamera,#0x1a4]
  * (m_fMouseAccelHorzntl, m_fMouseAccelVertical) */
 #define OFF_CAM_MOUSE_ACCEL 0x1a0
+#define OFF_CAM_CHAIR_MULT  0x1a8  /* m_f3rdPersonCHairMultX/Y: Find3rdPersonCamTargetVector */
 
 #define OFF_PI_MONEY        0xd0   /* CPlayerInfo::Process: str w9,[x19,#0xd0] */
 #define OFF_PI_MONEY_SHOWN  0xd4   /* CHud::Draw prints [+0xd4] with "$%08d" */
 #define BLIP_COORD          4      /* eBlipType */
 #define BLIP_DISPLAY_BOTH   3      /* radar blip + 3D marker */
+#define BLIP_DISPLAY_BLIP_ONLY 2
+#define BLIP_CHAR           2      /* eBlipType: entity blip on a ped */
 
 #define PLAYERINFO_STRIDE   0x178  /* FindPlayerPed: mov w9,#0x178 */
 #define OFF_PAD_DISABLE_CTL 0xdf   /* CPlayerInfo::MakePlayerSafe: ldrb w8,[x0,#0xdf] on CPad::GetPad(0) */
