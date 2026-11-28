@@ -82,8 +82,11 @@ typedef struct {
     void   (*CPhysical_RemoveAndAdd)(void *self);
     void   (*CEntity_UpdateRwFrame)(void *self);
     void   (*CFont_SetScale)(float x, float y);
-    void   (*CFont_SetColor)(uint32_t rgba);       /* CRGBA by value */
-    void   (*CFont_SetDropColor)(uint32_t rgba);
+    /* CRGBA has a non-trivial copy constructor, so although the mangled name says
+     * "by value", the Itanium ABI passes it by invisible reference:
+     * CFont::SetColor: ldrb w9,[x0]  (0.1.0-0.1.4 passed the value -> SIGSEGV) */
+    void   (*CFont_SetColor)(const uint32_t *rgba);
+    void   (*CFont_SetDropColor)(const uint32_t *rgba);
     void   (*CFont_SetDropShadowPosition)(short);
     void   (*CFont_SetFontStyle)(short);
     void   (*CFont_PrintString)(float x, float y, uint16_t *s);

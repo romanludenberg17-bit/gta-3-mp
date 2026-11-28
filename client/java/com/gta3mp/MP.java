@@ -36,7 +36,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.1.4";
+    public static final String VERSION = "0.1.5";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -46,6 +46,7 @@ public final class MP {
     static native String nativeStatus();
     static native void nativeSetTextScale(float scale);
     static native int nativeIsSafeMode();
+    static native int nativeGameRunning();
 
     static boolean nativeOk;
     static String nativeError;
@@ -187,11 +188,20 @@ public final class MP {
                 .show();
             return;
         }
-        showConnectDialog();
+        // No modal dialog while the game is loading (focus changes during loading are
+        // risky): the connect dialog appears once the player is in the world.
+        // Long-press on "Чат" opens it at any time.
         ui.postDelayed(new Runnable() {
+            boolean asked;
             public void run() {
-                try { ensureChatButton(); } catch (Throwable t) { }
-                ui.postDelayed(this, 5000);
+                try {
+                    ensureChatButton();
+                    if (!asked && nativeGameRunning() != 0) {
+                        asked = true;
+                        showConnectDialog();
+                    }
+                } catch (Throwable t) { }
+                ui.postDelayed(this, 1000);
             }
         }, 1500);
     }

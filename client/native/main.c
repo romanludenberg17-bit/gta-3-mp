@@ -85,6 +85,7 @@ static void *g_r1;              /* dlopen handle of libR1.so */
 static uintptr_t g_r1_base;
 static void **g_ped_pool;       /* &CPools::ms_pPedPool */
 static int g_ok;                /* all symbols resolved and hooks installed */
+static volatile int g_game_running;  /* CGame::Process has run: player is in the world */
 static int g_safe_mode;         /* gta3mp_safemode file present: no hooks */
 
 #define RESOLVE(field, name)                                                  \
@@ -495,6 +496,11 @@ static void to_u16(const char *s, uint16_t *out, size_t cap)
     out[n] = 0;
 }
 
+static void font_color(uint32_t c)
+{
+    G.CFont_SetColor(&c);            /* CRGBA is passed by reference, see game.h */
+}
+
 static void font_begin(float scale, uint32_t color)
 {
     float H = (float)G.OS_ScreenGetHeight();
@@ -503,9 +509,10 @@ static void font_begin(float scale, uint32_t color)
     G.CFont_SetPropOn();
     G.CFont_SetFontStyle(0);
     G.CFont_SetScale(base * 0.45f, base * 0.8f);
-    G.CFont_SetColor(color);
+    font_color(color);
     G.CFont_SetDropShadowPosition(1);
-    G.CFont_SetDropColor(rgba(0, 0, 0, 255));
+    uint32_t drop = rgba(0, 0, 0, 255);
+    G.CFont_SetDropColor(&drop);
     G.CFont_SetRightJustifyOff();
 }
 
@@ -553,8 +560,8 @@ static void draw_overlay(void)
         const mpn_chat_line *l = &mpn_chat[(mpn_chat_head - k + MPN_CHAT_LINES) % MPN_CHAT_LINES];
         if (now - l->t > 30000)
             continue;
-        G.CFont_SetColor(l->from == GTA3MP_SERVER_ID ? rgba(255, 220, 120, 255)
-                                                    : rgba(255, 255, 255, 255));
+        font_color(l->from == GTA3MP_SERVER_ID ? rgba(255, 220, 120, 255)
+                                              : rgba(255, 255, 255, 255));
         draw_text(W * 0.01f, y + lh * shown, l->text);
         shown++;
     }
@@ -594,6 +601,7 @@ static void hook_CGame_Process(void)
     static int first = 1;
     if (first) {
         first = 0;
+        g_game_running = 1;
         mp_log("first CGame::Process (game loop running)");
     }
     STAGE("game");
@@ -710,6 +718,13 @@ static void default_files_dir(char *out, size_t cap)
             snprintf(pkg, sizeof pkg, "com.rockstar.gta3");
     }
     snprintf(out, cap, "/storage/emulated/0/Android/data/%s/files", pkg);
+}
+
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeGameRunning(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return g_game_running;
 }
 
 JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeIsSafeMode(JNIEnv *env, jclass cls)

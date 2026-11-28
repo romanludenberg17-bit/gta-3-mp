@@ -69,7 +69,10 @@ static void f_teleport(void *p, float x, float y, float z)
 static void f_setheading(void *p, float h) { (void)p; (void)h; }
 static void f_moveanim(void *p) { (void)p; n_moveanim++; }
 static void f_ff(float a, float b) { (void)a; (void)b; }
-static void f_u32(uint32_t c) { (void)c; }
+static uint32_t last_color;
+/* dereferences like the real CFont::SetColor: passing a value instead of a
+ * pointer (the 0.1.4 bug) crashes this test under ASan */
+static void f_color(const uint32_t *c) { last_color = *c; }
 static void f_s16(short s) { (void)s; }
 static void f_f(float f) { (void)f; }
 static void f_v(void) { }
@@ -121,8 +124,8 @@ static void setup_fake_game(void)
     G.CPhysical_RemoveAndAdd = f_noop;
     G.CEntity_UpdateRwFrame = f_noop;
     G.CFont_SetScale = f_ff;
-    G.CFont_SetColor = f_u32;
-    G.CFont_SetDropColor = f_u32;
+    G.CFont_SetColor = f_color;
+    G.CFont_SetDropColor = f_color;
     G.CFont_SetDropShadowPosition = f_s16;
     G.CFont_SetFontStyle = f_s16;
     G.CFont_PrintString = f_print;

@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.1.4** (on-foot sync + chat; Windows server package; crash reporter).
+UDP server. Current version **0.1.5** (on-foot sync + chat; Windows server package; crash reporter).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -42,9 +42,12 @@ AOSP testkey into `tools/cache/` (git-ignored).
    thread-safe `mpn_configure/mpn_disconnect/mpn_send_chat`.
 7. **Protocol** (`shared/protocol.h`): bump `GTA3MP_PROTO_VERSION` on any incompatible change;
    `_Static_assert`s pin the struct sizes. Server and client must be rebuilt together.
-8. Java is compiled against hand-written stubs in `client/stubs` (exact framework signatures,
+8. **Class-type arguments**: game functions taking a class "by value" (mangled `E5CRGBA`) may in
+   fact take a pointer (non-trivial copy ctor ⇒ indirect passing). Check the callee's disassembly
+   before declaring the prototype (`CFont::SetColor` does `ldrb w9,[x0]`; the 0.1.0–0.1.4 crash).
+9. Java is compiled against hand-written stubs in `client/stubs` (exact framework signatures,
    never packaged) and dexed with d8 into `classes2.dex`.
-9. **Server portability**: `server/platform.h` (POSIX + Winsock), `server/upnp.c` (SSDP/SOAP IGD,
+10. **Server portability**: `server/platform.h` (POSIX + Winsock), `server/upnp.c` (SSDP/SOAP IGD,
    env `GTA3MP_UPNP_LOCATION`/`GTA3MP_PUBLIC_IP_URL` overrides for tests). Windows launcher
    `.bat`/`README.txt` in `server/windows/` are UTF-8 with CRLF and start with `chcp 65001`.
    wine does not run in the cloud container, so the .exe is only cross-compiled there.
