@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.5.7'
+VERSION_NAME = '0.5.8'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
@@ -208,7 +208,8 @@ def build_windows_server(srv_src):
         print('  (x86_64-w64-mingw32-gcc not found: skipping the Windows server)')
         return
     exe = os.path.join(BUILD, 'gta3mp-server.exe')
-    run(mingw, '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-static', '-s', '-o', exe,
+    run(mingw, '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-static', '-s',
+        f'-DGTA3MP_VERSION="{VERSION_NAME}"', '-o', exe,
         *srv_src, *lua_objects(mingw, 'win'), '-lws2_32')
     zpath = os.path.join(OUT, f'GTA3MP-Server-Windows-v{VERSION_NAME}.zip')
     wdir = os.path.join(ROOT, 'server/windows')
@@ -353,7 +354,8 @@ def main():
     print('-- building server')
     srv_src = [os.path.join(ROOT, 'server/gta3mp_server.c'), os.path.join(ROOT, 'server/upnp.c'),
                os.path.join(ROOT, 'server/script.c')]
-    run('cc', '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-D_DEFAULT_SOURCE', '-o',
+    run('cc', '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', '-D_DEFAULT_SOURCE',
+        f'-DGTA3MP_VERSION="{VERSION_NAME}"', '-o',
         os.path.join(OUT, 'gta3mp-server'), *srv_src, *lua_objects('cc', 'linux', ['-DLUA_USE_POSIX']),
         '-lm', '-lpthread')
     with zipfile.ZipFile(os.path.join(OUT, f'GTA3MP-Server-Linux-v{VERSION_NAME}.zip'), 'w',

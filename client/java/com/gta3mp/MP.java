@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.5.7";
+    public static final String VERSION = "0.5.8";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -350,7 +350,7 @@ public final class MP {
         }
         boolean pass = !dialogOpen && nativeGameRunning() != 0 && nativePassengerPrompt() >= 0;
         passengerButton.setVisibility(pass ? View.VISIBLE : View.GONE);
-        // admins and the owner: a small 🛡 pill next to Чат/Меню opens the admin panel
+        // the server owner only: a small 🛡 pill next to Чат/Меню opens the admin panel
         if (adminButton == null || adminButton.getParent() == null) {
             adminButton = Ui.floating("🛡", new View.OnClickListener() {
                 public void onClick(View v) { nativeChat("/admin"); }
@@ -361,7 +361,7 @@ public final class MP {
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL,
                 -Ui.dp(152), Ui.dp(6)));           // left of "Чат": the game's camera button is right
         }
-        adminButton.setVisibility(nativeMyRole() > 0 ? View.VISIBLE : View.GONE);
+        adminButton.setVisibility(nativeMyRole() == 2 ? View.VISIBLE : View.GONE);   // the owner only
     }
 
     static String esc(String s) {
@@ -457,6 +457,15 @@ public final class MP {
         String chat = nativeChatLines();
         if (chat != null && !chat.equals(lastChat) && chatView != null) {
             lastChat = chat;
+            int vi = chat.indexOf("(сервер ");
+            if (vi >= 0 && !versionWarned) {
+                int ve = chat.indexOf(')', vi);
+                String sv = ve > vi ? chat.substring(vi + 8, ve) : "";
+                versionWarned = true;
+                if (!sv.equals(VERSION) && !sv.equals("dev"))
+                    toast("GTA3MP: сервер версии " + sv + ", а игра " + VERSION
+                        + ". Обновите сервер (новый архив Server-Windows), иначе часть функций не работает.");
+            }
             StringBuilder html = new StringBuilder();
             for (String line : chat.split("\n")) {
                 int sep = line.indexOf('\u001f');
@@ -880,6 +889,7 @@ public final class MP {
     }
 
     static boolean touchRouterInstalled;
+    static boolean versionWarned;
 
     /** camera look by swipe (TouchRouter cuts the look finger out of the game's touches) */
     static void ensureLookZone() {

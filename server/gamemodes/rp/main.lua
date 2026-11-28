@@ -1135,7 +1135,7 @@ local function admin_panel(id)
 end
 local ADMIN_ACTIONS = { "📍 Телепортировать ко мне", "🚀 Телепорт к игроку", "❤ Вылечить",
     "💰 Выдать $10 000", "👢 Кикнуть", "⛔ Забанить" }
-admin_cmds.admin = { 1, function(id) admin_panel(id) end }
+admin_cmds.admin = { 4, function(id) admin_panel(id) end }   -- the panel: the owner only
 admin_cmds.kick = { 1, function(id, args, raw)
     local t = tonumber(args[1])
     if not t or not IsPlayerConnected(t) then return util.err(id, "/kick [id] [причина]") end
@@ -1242,7 +1242,7 @@ function OnPlayerConnect(id)
         return Kick(id, "Вы забанены: " .. (b.reason or ""))
     end
     P[id] = { name = GetPlayerName(id), logged = false, tries = 0 }
-    util.msg(id, C.WHITE, "Добро пожаловать на GTA3MP Role Play!")
+    util.msg(id, C.WHITE, "Добро пожаловать на GTA3MP Role Play! (сервер " .. (SERVER_VERSION or "?") .. ")")
     show_login(id)
 end
 
@@ -1322,6 +1322,7 @@ function OnDialogResponse(id, dialog, response, item, input)
     local a = p.acc
 
     if dialog == D.ADMIN then
+        if (acc(id).admin or 0) < 4 then return end
         local t = response and p.admin_ids and p.admin_ids[item + 1]
         if not t then return end
         p.admin_target = t
@@ -1330,7 +1331,7 @@ function OnDialogResponse(id, dialog, response, item, input)
     elseif dialog == D.ADMIN_ACT then
         if not response then return admin_panel(id) end
         local t = p.admin_target
-        if not t or not acc(t) or (acc(id).admin or 0) < 1 then return end
+        if not t or not acc(t) or (acc(id).admin or 0) < 4 then return end
         local lvl = acc(id).admin or 0
         if item == 0 then bring(id, t)
         elseif item == 1 then local x, y, z = GetPlayerPos(t); if x then SetPlayerPos(id, x + 1, y, z, 0) end

@@ -584,6 +584,11 @@ int script_load(const char *path)
     lua_pop(L, 1);
     lua_pushstring(L, dir);
     lua_setglobal(L, "SCRIPT_DIR");
+#ifndef GTA3MP_VERSION
+#define GTA3MP_VERSION "dev"
+#endif
+    lua_pushstring(L, GTA3MP_VERSION);
+    lua_setglobal(L, "SERVER_VERSION");
 
     lua_pushcfunction(L, traceback);
     if (luaL_loadfile(L, path) != LUA_OK || lua_pcall(L, 0, 0, -2) != LUA_OK) {

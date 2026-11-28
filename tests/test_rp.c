@@ -342,8 +342,14 @@ int main(int argc, char **argv)
         WAIT(cars_spawned == 2, 2000);
         CHECK(cars_spawned == 2 && car_model == 111 && car_warp == 0);
         printf("  car showroom + own car: OK\n");
+        mpn_send_chat("/admin");                 /* level 3 admin: the panel is the owner's */
+        WAIT(chat_has("Недостаточно прав"), 2000);
+        CHECK(chat_has("Недостаточно прав"));
+        fprintf(console, "makeadmin Tester 4\n");
+        fflush(console);
+        pump(300);
         last_dialog = -1;
-        mpn_send_chat("/admin");                 /* Tester is an admin in this test */
+        mpn_send_chat("/admin");
         WAIT(last_dialog == 92, 2000);
         CHECK(last_dialog == 92);
         answer(92, 1, 0, "");                    /* first player: itself */
