@@ -745,6 +745,12 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
         STAGE("game");
         return JNI_VERSION_1_6;
     }
+#ifdef GTA3MP_NO_HOOKS
+    g_safe_mode = 3;                 /* diagnostic build: library + Java only */
+    mp_log("diagnostic build: hooks disabled at compile time");
+    STAGE("game");
+    return JNI_VERSION_1_6;
+#endif
     STAGE("JNI_OnLoad:resolve");
     if (game_resolve() == 0) {
         STAGE("JNI_OnLoad:hooks");

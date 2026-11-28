@@ -36,7 +36,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.1.3";
+    public static final String VERSION = "0.1.4";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -163,6 +163,10 @@ public final class MP {
     static void afterCrashCheck() {
         if (!nativeOk) {
             toast("GTA3MP: библиотека не загрузилась: " + nativeError);
+            return;
+        }
+        if (nativeIsSafeMode() == 3) {
+            toast("GTA3MP тест: библиотека и Java загружены, хуки отключены (сборка nohooks)");
             return;
         }
         if (nativeIsSafeMode() == 2) {

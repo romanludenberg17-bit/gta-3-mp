@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.1.3'
+VERSION_NAME = '0.1.4'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
@@ -78,12 +78,22 @@ def patch_smali(path):
     open(path, 'w', encoding='utf-8').write(s)
 
 
-def build_native(ndk):
+# Diagnostic variants (python3 build.py <apk> --variant NAME): each adds one change, so a
+# crash can be bisected on the device.
+VARIANTS = {
+    'resign':  'original APK, only re-packed and re-signed by tools/apksign.py',
+    'no32':    'resign + lib/armeabi-v7a removed',
+    'nohooks': 'full GTA3MP (Java + libgta3mp.so) but no game hooks installed',
+    'full':    'full GTA3MP (default)',
+}
+
+
+def build_native(ndk, extra=()):
     cc = os.path.join(ndk, 'toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang')
     out = os.path.join(BUILD, 'libgta3mp.so')
     run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-std=gnu11', '-fPIC', '-shared',
         '-fvisibility=hidden', '-fstack-protector-strong',
-        f'-DGTA3MP_VERSION="{VERSION_NAME}"',
+        f'-DGTA3MP_VERSION="{VERSION_NAME}"', *extra,
         '-Wl,-z,max-page-size=16384', '-Wl,--gc-sections', '-Wl,-z,relro,-z,now',
         '-o', out,
         os.path.join(ROOT, 'client/native/main.c'), os.path.join(ROOT, 'client/native/crash.c'),
@@ -131,10 +141,30 @@ def build_windows_server(srv_src):
     print(f'  {zpath}')
 
 
+def verify_signature(out_apk):
+    print('-- verifying')
+    vdir = os.path.join(BUILD, 'verify')
+    os.makedirs(vdir, exist_ok=True)
+    cp = os.path.join(CACHE, 'apksig-8.5.2.jar')
+    run('javac', '-Xlint:-options', '-cp', cp, '-d', vdir, os.path.join(ROOT, 'tools/verify/VerifyApk.java'))
+    r = run('java', '-cp', cp + os.pathsep + vdir, 'VerifyApk', out_apk, capture_output=True, text=True,
+            check=False)
+    print('  ' + r.stdout.strip().replace('\n', '\n  '))
+    if r.returncode != 0 or 'cert_sha256=' + fetch_tools.TESTKEY_CERT_SHA256 not in r.stdout:
+        sys.exit('signature verification failed')
+
+
 def main():
-    if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
-        sys.exit(__doc__)
-    src_apk = sys.argv[1]
+    args = sys.argv[1:]
+    variant = 'full'
+    if '--variant' in args:
+        i = args.index('--variant')
+        variant = args[i + 1] if i + 1 < len(args) else ''
+        del args[i:i + 2]
+    if len(args) != 1 or not os.path.isfile(args[0]) or variant not in VARIANTS:
+        sys.exit(__doc__ + '\nvariants: ' + ', '.join(f'{k} ({v})' for k, v in VARIANTS.items()))
+    src_apk = args[0]
+    print(f'-- variant: {variant}: {VARIANTS[variant]}')
     print(f'== GTA3MP {VERSION_NAME}')
     fetch_tools.main()
     ndk = fetch_tools.find_ndk()
@@ -160,6 +190,16 @@ def main():
         if apksign._is_sig_file('META-INF/' + f):
             os.unlink(os.path.join(tree, 'META-INF', f))
 
+    if variant in ('resign', 'no32'):
+        if variant == 'no32':
+            shutil.rmtree(os.path.join(tree, 'lib/armeabi-v7a'), ignore_errors=True)
+        out_apk = os.path.join(OUT, f'GTA3MP-test-{variant}.apk')
+        apksign.build_and_sign(tree, out_apk, os.path.join(CACHE, 'testkey.key.pem'),
+                               os.path.join(CACHE, 'testkey.x509.pem'))
+        verify_signature(out_apk)
+        print(f'\nOK: {out_apk}')
+        return
+
     print('-- patching classes.dex')
     smali_dir = os.path.join(BUILD, 'smali')
     java('com.android.tools.smali.baksmali.Main', 'd', os.path.join(tree, 'classes.dex'), '-o', smali_dir)
@@ -170,25 +210,17 @@ def main():
     shutil.copy(build_java(), os.path.join(tree, 'classes2.dex'))
 
     print('-- building libgta3mp.so')
-    so = build_native(ndk)
+    so = build_native(ndk, ['-DGTA3MP_NO_HOOKS'] if variant == 'nohooks' else [])
     shutil.copy(so, os.path.join(tree, 'lib/arm64-v8a/libgta3mp.so'))
     shutil.rmtree(os.path.join(tree, 'lib/armeabi-v7a'), ignore_errors=True)
 
     print('-- signing')
-    out_apk = os.path.join(OUT, f'GTA3MP-v{VERSION_NAME}.apk')
+    out_apk = os.path.join(OUT, f'GTA3MP-v{VERSION_NAME}.apk' if variant == 'full'
+                           else f'GTA3MP-test-{variant}.apk')
     apksign.build_and_sign(tree, out_apk, os.path.join(CACHE, 'testkey.key.pem'),
                            os.path.join(CACHE, 'testkey.x509.pem'))
 
-    print('-- verifying')
-    vdir = os.path.join(BUILD, 'verify')
-    os.makedirs(vdir)
-    cp = os.path.join(CACHE, 'apksig-8.5.2.jar')
-    run('javac', '-Xlint:-options', '-cp', cp, '-d', vdir, os.path.join(ROOT, 'tools/verify/VerifyApk.java'))
-    r = run('java', '-cp', cp + os.pathsep + vdir, 'VerifyApk', out_apk, capture_output=True, text=True,
-            check=False)
-    print('  ' + r.stdout.strip().replace('\n', '\n  '))
-    if r.returncode != 0 or 'cert_sha256=' + fetch_tools.TESTKEY_CERT_SHA256 not in r.stdout:
-        sys.exit('signature verification failed')
+    verify_signature(out_apk)
     with zipfile.ZipFile(out_apk) as z:
         names = set(z.namelist())
         assert z.testzip() is None
@@ -199,6 +231,10 @@ def main():
     needed = subprocess.check_output(['readelf', '-d', so], text=True)
     libs = sorted(re.findall(r'Shared library: \[(.+?)\]', needed))
     assert libs == ['libc.so', 'libdl.so', 'liblog.so', 'libm.so'], libs
+
+    if variant != 'full':
+        print(f'\nOK: {out_apk}')
+        return
 
     print('-- building server')
     srv_src = [os.path.join(ROOT, 'server/gta3mp_server.c'), os.path.join(ROOT, 'server/upnp.c')]

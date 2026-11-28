@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.1.3** (on-foot sync + chat; Windows server package; crash reporter).
+UDP server. Current version **0.1.4** (on-foot sync + chat; Windows server package; crash reporter).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -50,6 +50,8 @@ AOSP testkey into `tools/cache/` (git-ignored).
    wine does not run in the cloud container, so the .exe is only cross-compiled there.
 
 ## 4. Diagnostics
+Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds
+`output/GTA3MP-test-<variant>.apk`, each adding one change on top of the previous one.
 Crashes: `client/native/crash.c` (signals) and `MP.installCrashHandler` (Java) write
 `<files>/gta3mp_crash.txt` with signal, pc/lr as lib+offset and the last `STAGE()`; the next start
 shows it (immediately) and offers safe mode (`gta3mp_safemode` file → JNI_OnLoad installs no hooks).
