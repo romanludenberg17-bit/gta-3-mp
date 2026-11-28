@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.5.3";
+    public static final String VERSION = "0.5.4";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -889,8 +889,8 @@ public final class MP {
     }
 
     // ---------------------------------------------------------- crosshair + aim button
-    static View[] cross;
-    static Button aimButton;
+    static View dot, ring, ringOut;
+    static View aimButton;
     static int aimL, aimT, aimR, aimB;          // its rectangle on the screen (TouchRouter)
     static volatile boolean aimVisible;
 
@@ -902,37 +902,61 @@ public final class MP {
         nativeSetAim(on ? 1 : 0);
         final boolean o = on;
         if (aimButton != null) ui.post(new Runnable() {
-            public void run() { aimButton.setAlpha(o ? 1f : 0.75f); }
+            public void run() { aimButton.setAlpha(o ? 1f : 0.6f); }
         });
     }
 
+    static android.graphics.drawable.GradientDrawable oval(int fill, int strokeW, int stroke) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+        g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        g.setColor(fill);
+        if (strokeW > 0) g.setStroke(strokeW, stroke);
+        return g;
+    }
+
+    static void place(View v, int cx, int cy, int size) {
+        v.setLayoutParams(Ui.at(size, size, Gravity.TOP | Gravity.LEFT, cx - size / 2, cy - size / 2));
+    }
+
+    /** GTA SA crosshair while aiming: a white dot with a black edge, a ring for the shotgun */
     static void crosshairTick() {
-        if (cross == null || cross[0].getParent() == null) {
-            cross = new View[5];
-            for (int i = 0; i < 5; i++) {
-                cross[i] = new View(act);
-                cross[i].setBackgroundColor(i == 4 ? 0xFFF2B705 : 0xE6FFFFFF);
-                cross[i].setVisibility(View.GONE);
-                act.addContentView(cross[i], Ui.at(1, 1, Gravity.TOP | Gravity.LEFT, 0, 0));
+        if (dot == null || dot.getParent() == null) {
+            dot = new View(act);
+            dot.setBackground(oval(0xFFFFFFFF, Math.max(1, Ui.dp(1.5f)), 0xFF000000));
+            ringOut = new View(act);
+            ringOut.setBackground(oval(0x00000000, Ui.dp(4), 0xB3000000));
+            ring = new View(act);
+            ring.setBackground(oval(0x00000000, Ui.dp(2), 0xFFFFFFFF));
+            for (View v : new View[] {ringOut, ring, dot}) {
+                v.setVisibility(View.GONE);
+                act.addContentView(v, Ui.at(1, 1, Gravity.TOP | Gravity.LEFT, 0, 0));
             }
         }
         int pos = dialogOpen || pauseMenu != null ? -1 : nativeCrosshair();
-        for (int i = 0; i < 5; i++) cross[i].setVisibility(pos < 0 ? View.GONE : View.VISIBLE);
+        boolean shotgun = pos >= 0 && (pos & (1 << 29)) != 0;
+        dot.setVisibility(pos >= 0 ? View.VISIBLE : View.GONE);
+        ring.setVisibility(shotgun ? View.VISIBLE : View.GONE);
+        ringOut.setVisibility(shotgun ? View.VISIBLE : View.GONE);
         if (pos >= 0) {
-            int cx = (int) ((pos >> 16) / 10000f * Ui.screenW), cy = (int) ((pos & 0xFFFF) / 10000f * Ui.screenH);
-            int t = Math.max(2, Ui.dp(2)), len = Ui.dp(9), gap = Ui.dp(5);
-            int[][] r = {{cx - gap - len, cy - t / 2, len, t}, {cx + gap, cy - t / 2, len, t},
-                         {cx - t / 2, cy - gap - len, t, len}, {cx - t / 2, cy + gap, t, len},
-                         {cx - t, cy - t, t * 2, t * 2}};
-            for (int i = 0; i < 5; i++)
-                cross[i].setLayoutParams(Ui.at(r[i][2], r[i][3], Gravity.TOP | Gravity.LEFT, r[i][0], r[i][1]));
+            int cx = (int) (((pos >> 15) & 0x3FFF) / 10000f * Ui.screenW);
+            int cy = (int) ((pos & 0x7FFF) / 10000f * Ui.screenH);
+            place(dot, cx, cy, Ui.dp(shotgun ? 5 : 7));
+            place(ring, cx, cy, Ui.dp(46));
+            place(ringOut, cx, cy, Ui.dp(48));
         }
-        // 🎯: hold to aim a gun without firing (right side, above the fire button)
+        // the aim button with the game's own icon (assets/es2/lockon.png)
         if (aimButton == null || aimButton.getParent() == null) {
-            aimButton = Ui.floating("🎯", null);
-            aimButton.setTextSize(22);
-            aimButton.setAlpha(0.75f);
-            int size = Ui.dp(64);
+            View b;
+            try {
+                android.widget.ImageView iv = new android.widget.ImageView(act);
+                iv.setImageBitmap(android.graphics.BitmapFactory.decodeStream(act.getAssets().open("es2/lockon.png")));
+                b = iv;
+            } catch (Throwable t) {
+                b = Ui.floating("🎯", null);
+            }
+            aimButton = b;
+            aimButton.setAlpha(0.6f);
+            int size = Ui.dp(70);
             aimL = (int) (Ui.screenW * 0.80f);
             aimT = (int) (Ui.screenH * 0.24f);
             aimR = aimL + size;

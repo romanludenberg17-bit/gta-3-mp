@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.5.3** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
+UDP server. Current version **0.5.4** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
 skins shop, house interiors, roles, custom overlay UI, 3D markers, autostart, swipe camera).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
@@ -159,13 +159,16 @@ AOSP testkey into `tools/cache/` (git-ignored).
    the MotionEvents passed on (actions renumbered, POINTER_DOWN/UP -> DOWN/UP when it is the only
    other finger); everything else reaches the game unchanged.
 
-30. **Aiming (0.5.3)**: GOT hook `CPad::GetTarget` (PLT) returns 1 while the Java 🎯 button is held
-   (guns/throwables 2..11). While aiming on foot: camera frame moved forward + over the right
-   shoulder, FOV 52 (SetFOV hook), the ped faces the camera yaw; the crosshair is drawn by Java
-   (`nativeCrosshair`, CHairMult scaled by tan(35°)/tan(26°) while zoomed): DrawRect from the
-   CHud hook did not show on the device. Lock-on (`FindWeaponLockOnTarget`) only runs when
-   `m_bUseMouse3rdPerson` is 0, so the modern camera already disables it. TouchRouter also claims
-   the finger on 🎯. Car view: vertical swipe = `g_car_pitch` applied to the camera frame.
+30. **Aiming (0.5.4)**: Java button with the game's own icon (`assets/es2/lockon.png`), shown on
+   foot with any weapon; TouchRouter claims its finger. Guns/throwables (slot >= 2): our SA-style
+   aim — camera frame forward + over the right shoulder, FOV 52 (SetFOV hook), ped faces the camera
+   yaw, Java crosshair (white dot with a black edge, ring for the shotgun) only while held
+   (`nativeCrosshair`: bit 29 shotgun, x bits 15..28, y bits 0..14, CHairMult scaled by
+   tan35/tan26). The target key is NOT pressed for guns (it switched to 1st person). Melee: GOT hook
+   `CPad::GetTarget` returns 1 while held = the game's own melee lock-on. The game's mouse-camera
+   crosshair is hidden: during CHud::Draw the GOT hook `CCam::Using3rdPersonMouseCam` returns 0.
+   Lock-on for guns (`FindWeaponLockOnTarget`) only runs when `m_bUseMouse3rdPerson` is 0.
+   Car view: vertical swipe = `g_car_pitch` applied to the camera frame.
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

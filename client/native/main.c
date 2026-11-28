@@ -1765,9 +1765,25 @@ static volatile int g_aim_active;        /* on foot, gun in hand, 🎯 held: SA-
 /* CPad::GetTarget (via PLT): the aim button counts as the target key (aim without firing) */
 static int hook_CPad_GetTarget(void *pad)
 {
-    if (g_aim_hold && g_cam_modern && !FLD(pad, OFF_PAD_DISABLE_CTL, uint8_t))
-        return 1;
+    /* melee only: the game's own target lock (auto-aim for fists/bat). With guns the
+     * target key would switch the camera to 1st person: SA-style aiming is ours. */
+    if (g_aim_hold && g_cam_modern && !FLD(pad, OFF_PAD_DISABLE_CTL, uint8_t)) {
+        void *me = G.FindPlayerPed();
+        if (me && FLD(me, OFF_PED_CURWEAPON, int8_t) <= 1)
+            return 1;
+    }
     return orig_CPad_GetTarget(pad);
+}
+
+/* CHud::Draw draws the mouse-camera crosshair when CCam::Using3rdPersonMouseCam();
+ * our own (Java) crosshair replaces it, so the HUD is told "no mouse camera" */
+static volatile int g_in_hud;
+static int (*orig_CCam_Using3rdPersonMouseCam)(void *cam);
+static int hook_CCam_Using3rdPersonMouseCam(void *cam)
+{
+    if (g_in_hud && g_cam_modern)
+        return 0;
+    return orig_CCam_Using3rdPersonMouseCam(cam);
 }
 
 static void *(*orig_RwFrameUpdateObjects)(void *frame);
@@ -1924,86 +1940,38 @@ static void hook_CGame_Process(void)
     g_in_car = me && FLD(me, OFF_PED_INVEHICLE, uint8_t);
 }
 
-/* Free-aim crosshair for fists/melee (the game draws one only for guns). Same
- * spot the 3rd-person aim uses: TheCamera m_f3rdPersonCHairMultX/Y right after the
- * mouse accel (CCamera::Find3rdPersonCamTargetVector: ldr s1,[x21,#0x1a8]). */
-/* where the crosshair goes (x, y in 1/10000 of the screen), or -1 for none. Drawn by
- * Java: rectangles drawn from the CHud::Draw hook did not show up on the device */
+/* Where the SA-style crosshair goes, or -1. Same spot the 3rd-person aim uses:
+ * TheCamera m_f3rdPersonCHairMultX/Y (Find3rdPersonCamTargetVector: ldr s1,[x21,#0x1a8]).
+ * Drawn by Java: rectangles from the CHud::Draw hook did not show up on the device. */
 static int crosshair_pos(void)
 {
-    if (!g_ok || !g_cam_modern || !g_on_foot || !g_game_running || !G.TheCamera)
-        return -1;
-    if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE])
-        return -1;
-    if (G.CCutsceneMgr_ms_running && *G.CCutsceneMgr_ms_running)
+    /* only while the aim button is held with a gun (bits: 29 = shotgun ring,
+     * 15..28 = x, 0..14 = y in 1/10000 of the screen) */
+    if (!g_aim_active || !G.TheCamera)
         return -1;
     void *me = G.FindPlayerPed();
     if (!me)
         return -1;
     int8_t slot = FLD(me, OFF_PED_CURWEAPON, int8_t);
-    if (slot > 1 && !g_aim_hold)
-        return -1;                       /* guns: the game shows its own while firing */
-    int ps = FLD(me, OFF_PED_STATE, int);
-    if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD)
-        return -1;
     const float *mult = (const float *)((uint8_t *)G.TheCamera + OFF_CAM_CHAIR_MULT);
     float mx = mult[0] > 0.2f && mult[0] < 0.8f ? mult[0] : 0.53f;
     float my = mult[1] > 0.2f && mult[1] < 0.8f ? mult[1] : 0.40f;
-    if (g_aim_active) {
-        /* the shot follows the game camera's ray (FOV 70: Process_FollowPedWithMouse);
-         * we render with FOV 52, so the same ray lands further from the centre */
-        float k = tanf(35.f * 3.14159265f / 180.f) / tanf(26.f * 3.14159265f / 180.f);
-        mx = 0.5f + (mx - 0.5f) * k;
-        my = 0.5f + (my - 0.5f) * k;
-    }
-    return ((int)(mx * 10000) << 16) | (int)(my * 10000);
+    /* the shot follows the game camera's ray (FOV 70: Process_FollowPedWithMouse);
+     * we render with FOV 52, so the same ray lands further from the centre */
+    float k = tanf(35.f * 3.14159265f / 180.f) / tanf(26.f * 3.14159265f / 180.f);
+    mx = 0.5f + (mx - 0.5f) * k;
+    my = 0.5f + (my - 0.5f) * k;
+    return (slot == 4 ? 1 << 29 : 0) | ((int)(mx * 10000) << 15) | (int)(my * 10000);
 }
 
+/* the 🎯 button: on foot with the modern camera, any weapon */
 static int gun_in_hand(void)
 {
     if (!g_ok || !g_cam_modern || !g_on_foot || !g_game_running)
         return 0;
-    void *me = G.FindPlayerPed();
-    if (!me)
-        return 0;
-    int8_t slot = FLD(me, OFF_PED_CURWEAPON, int8_t);
-    return slot >= 2 && slot <= 11;          /* every gun and throwable, not melee */
-}
-
-static __attribute__((unused)) void draw_melee_crosshair(void)
-{
-    if (!g_cam_modern || !g_on_foot || !G.TheCamera || !G.CSprite2d_DrawRect)
-        return;
     if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE])
-        return;
-    if (G.CCutsceneMgr_ms_running && *G.CCutsceneMgr_ms_running)
-        return;
-    void *me = G.FindPlayerPed();
-    if (!me)
-        return;
-    int8_t slot = FLD(me, OFF_PED_CURWEAPON, int8_t);
-    if (slot > 1)
-        return;                          /* guns: the game's own crosshair */
-    int ps = FLD(me, OFF_PED_STATE, int);
-    if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD)
-        return;
-    const float *mult = (const float *)((uint8_t *)G.TheCamera + OFF_CAM_CHAIR_MULT);
-    float mx = mult[0] > 0.2f && mult[0] < 0.8f ? mult[0] : 0.53f;
-    float my = mult[1] > 0.2f && mult[1] < 0.8f ? mult[1] : 0.40f;
-    float W = (float)G.OS_ScreenGetWidth(), H = (float)G.OS_ScreenGetHeight();
-    float cx = W * mx, cy = H * my, u = H * 0.004f, len = H * 0.016f, gap = H * 0.008f;
-    uint32_t white = rgba(255, 255, 255, 210), black = rgba(0, 0, 0, 160);
-    float bars[4][4] = {
-        RECT(cx - gap - len, cy - u, cx - gap, cy + u), RECT(cx + gap, cy - u, cx + gap + len, cy + u),
-        RECT(cx - u, cy - gap - len, cx + u, cy - gap), RECT(cx - u, cy + gap, cx + u, cy + gap + len),
-    };
-    for (int i = 0; i < 4; i++) {
-        float o[4] = {bars[i][0] - 1, bars[i][1] + 1, bars[i][2] + 1, bars[i][3] - 1};
-        G.CSprite2d_DrawRect(o, &black);
-        G.CSprite2d_DrawRect(bars[i], &white);
-    }
-    float dot[4] = RECT(cx - u, cy - u, cx + u, cy + u);
-    G.CSprite2d_DrawRect(dot, &white);
+        return 0;
+    return G.FindPlayerPed() != NULL;
 }
 
 static void hook_CHud_Draw(void)
@@ -2013,7 +1981,9 @@ static void hook_CHud_Draw(void)
         first = 0;
         mp_log("first CHud::Draw");
     }
+    g_in_hud = orig_CCam_Using3rdPersonMouseCam != NULL;
     orig_CHud_Draw();
+    g_in_hud = 0;
 
     pthread_mutex_lock(&g_tick_mu);
     draw_overlay();
@@ -2399,6 +2369,9 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
                      (void **)&orig_RwFrameUpdateObjects) != 0 ||
             got_hook("_ZN5CDraw6SetFOVEf", (void *)hook_CDraw_SetFOV, (void **)&orig_CDraw_SetFOV) != 0)
             mp_log("car view hooks not installed");
+        if (got_hook("_ZN4CCam22Using3rdPersonMouseCamEv", (void *)hook_CCam_Using3rdPersonMouseCam,
+                     (void **)&orig_CCam_Using3rdPersonMouseCam) != 0)
+            orig_CCam_Using3rdPersonMouseCam = NULL;
         if (got_hook("_ZN4CPad9GetTargetEv", (void *)hook_CPad_GetTarget, (void **)&orig_CPad_GetTarget) != 0)
             mp_log("aim button hook not installed");
         if (got_hook("_ZN4CPad10UpdatePadsEv", (void *)hook_CPad_UpdatePads,
