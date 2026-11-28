@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.5.1";
+    public static final String VERSION = "0.5.2";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -373,22 +373,20 @@ public final class MP {
             ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    static TextView pauseItem(String label, final Runnable r) {
-        final TextView t = Ui.text(label.toUpperCase(), 30, 0xFFE8E8E8, true);
-        t.setTypeface(android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD_ITALIC));
-        t.setShadowLayer(6f, 2f, 2f, 0xFF000000);
-        t.setPadding(Ui.dp(18), Ui.dp(4), Ui.dp(18), Ui.dp(4));
+    static TextView pauseItem(String label, boolean primary, final Runnable r) {
+        final TextView t = Ui.text(label, 19, primary ? 0xFF111111 : Ui.TEXT, true);
+        t.setBackground(Ui.round(primary ? Ui.ACCENT : 0x26FFFFFF, 10, primary ? 0 : 0x40FFFFFF));
+        t.setPadding(Ui.dp(18), Ui.dp(11), Ui.dp(18), Ui.dp(11));
         t.setClickable(true);
         t.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                t.setTextColor(Ui.ACCENT);
                 try { r.run(); } catch (Throwable e) { }
             }
         });
         return t;
     }
 
-    /** GTA III PC look: the picture, a dark band on the left, a big italic text list */
+    /** GTA III PC look: our picture, a solid dark column with the menu on the left */
     static FrameLayout buildPauseMenu() {
         FrameLayout root = new FrameLayout(act);
         root.setBackgroundColor(0xFF0B0F18);
@@ -402,36 +400,39 @@ public final class MP {
         } catch (Throwable t) { }
         LinearLayout list = new LinearLayout(act);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setBackgroundColor(0x99000000);
-        list.setPadding(Ui.dp(26), Ui.dp(18), Ui.dp(26), Ui.dp(18));
-        TextView head = Ui.text("ПАУЗА", 16, Ui.ACCENT, true);
-        head.setPadding(Ui.dp(18), 0, 0, Ui.dp(6));
+        list.setGravity(Gravity.CENTER_VERTICAL);
+        list.setBackgroundColor(0xF20E121C);
+        list.setPadding(Ui.dp(28), Ui.dp(16), Ui.dp(28), Ui.dp(16));
+        TextView head = Ui.text("ПАУЗА", 30, Ui.ACCENT, true);
         list.addView(head);
-        list.addView(pauseItem("Продолжить", new Runnable() {
+        View bar = new View(act);
+        bar.setBackground(Ui.round(Ui.ACCENT, 2, 0));
+        list.addView(bar, Ui.lin(Ui.dp(56), Ui.dp(3), Ui.dp(2)));
+        int gap = Ui.dp(9);
+        list.addView(pauseItem("Продолжить игру", true, new Runnable() {
             public void run() { nativeResume(); }
-        }));
-        list.addView(pauseItem("Карта и настройки игры", new Runnable() {
-            public void run() { pauseSkipped = true; Ui.remove(pauseMenu); pauseMenu = null; }
-        }));
-        list.addView(pauseItem("Мультиплеер и управление", new Runnable() {
+        }), Ui.lin(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(14)));
+        list.addView(pauseItem("Настройки", false, new Runnable() {
             public void run() { showControlsDialog(); }
-        }));
-        list.addView(pauseItem("Сервер", new Runnable() {
+        }), Ui.lin(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, gap));
+        list.addView(pauseItem("Сервер и ник", false, new Runnable() {
             public void run() { showConnectDialog(); }
-        }));
-        list.addView(pauseItem("📢 Наш Telegram", new Runnable() {
+        }), Ui.lin(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, gap));
+        list.addView(pauseItem("Карта и меню игры", false, new Runnable() {
+            public void run() { pauseSkipped = true; Ui.remove(pauseMenu); pauseMenu = null; }
+        }), Ui.lin(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, gap));
+        list.addView(pauseItem("Telegram канал", false, new Runnable() {
             public void run() {
                 act.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
                     android.net.Uri.parse(TELEGRAM)));
             }
-        }));
-        list.addView(pauseItem("Выйти из игры", new Runnable() {
+        }), Ui.lin(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, gap));
+        list.addView(pauseItem("Выйти из игры", false, new Runnable() {
             public void run() { nativeDisconnect(); System.exit(0); }
-        }));
-        TextView ver = Ui.text("GTA3MP " + VERSION + "  ·  t.me/rommy_apps", 12, 0xB3FFFFFF, false);
-        ver.setPadding(Ui.dp(18), Ui.dp(10), 0, 0);
-        list.addView(ver);
-        root.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+        }), Ui.lin(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, gap));
+        TextView ver = Ui.text("GTA3MP " + VERSION + "   t.me/rommy_apps", 12, Ui.TEXT_DIM, false);
+        list.addView(ver, Ui.lin(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(12)));
+        root.addView(list, new FrameLayout.LayoutParams((int) (Ui.screenW * 0.36f),
             ViewGroup.LayoutParams.MATCH_PARENT, Gravity.LEFT));
         return root;
     }
@@ -863,62 +864,28 @@ public final class MP {
         panel.show();
     }
 
-    static View lookZone;
-    static int lookPointer = -1;
-    static float lookX, lookY;
+    static boolean touchRouterInstalled;
 
-    /** swipe area over the free middle-right part of the screen (camera look) */
+    /** camera look by swipe (TouchRouter cuts the look finger out of the game's touches) */
     static void ensureLookZone() {
-        if (lookZone != null && lookZone.getParent() != null) return;
-        lookZone = new View(act);
-        lookZone.setOnTouchListener(new View.OnTouchListener() {
-            public boolean onTouch(View v, MotionEvent e) {
-                try { return lookTouch(e); } catch (Throwable t) { return false; }
-            }
-        });
-        int w = (int) (Ui.screenW * 0.42f), h = (int) (Ui.screenH * 0.52f);
-        act.addContentView(lookZone, Ui.at(w, h, Gravity.TOP | Gravity.LEFT,
-            (int) (Ui.screenW * 0.38f), (int) (Ui.screenH * 0.14f)));
-        // the game targets an old SDK, where a second finger goes to the view the first
-        // one touched (the stick): split touches so you can run and look at once
-        try {
-            Object v = lookZone.getParent();
-            while (v instanceof ViewGroup) {
-                ((ViewGroup) v).setMotionEventSplittingEnabled(true);
-                v = ((ViewGroup) v).getParent();
-            }
-        } catch (Throwable t) { }
+        if (touchRouterInstalled) return;
+        touchRouterInstalled = true;
+        TouchRouter.install(act);
     }
 
-    static boolean lookTouch(MotionEvent e) {
-        int a = e.getActionMasked();
-        if (a == MotionEvent.ACTION_DOWN) {
-            // in a car, in menus or with the classic camera the touch goes to the game
-            if (nativeLookActive() == 0) return false;
-            lookPointer = e.getPointerId(0);
-            lookX = e.getX(0);
-            lookY = e.getY(0);
-            return true;
-        }
-        if (lookPointer < 0) return false;
-        int idx = e.findPointerIndex(lookPointer);
-        if (a == MotionEvent.ACTION_MOVE && idx >= 0) {
-            float x = e.getX(idx), y = e.getY(idx);
-            float dx = (x - lookX) / Ui.density, dy = (y - lookY) / Ui.density;
-            lookX = x;
-            lookY = y;
-            SharedPreferences p = prefs();
-            float k = p.getFloat("cam_sens", 1f);
-            // 0.5.0 felt inverted on the device: the defaults are now the other way round
-            float sx = p.getInt("cam_invert_x", 0) == 1 ? 1f : -1f;
-            float sy = p.getInt("cam_invert", 0) == 1 ? 1f : -1f;
-            // mouse units: ~180 degrees per 300 dp horizontally, ~90 degrees vertically
-            nativeLook(dx * 1.7f * k * sx, dy * 0.5f * k * sy);
-        } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL
-                || (a == MotionEvent.ACTION_POINTER_UP && e.getPointerId(e.getActionIndex()) == lookPointer)) {
-            lookPointer = -1;
-        }
-        return true;
+    /** may a finger in the look area turn the camera now? */
+    static boolean lookAllowed() {
+        return !dialogOpen && pauseMenu == null && dealerBar == null && nativeLookActive() != 0;
+    }
+
+    static void lookDelta(float pxX, float pxY) {
+        float dx = pxX / Ui.density, dy = pxY / Ui.density;
+        SharedPreferences p = prefs();
+        float k = p.getFloat("cam_sens", 1f);
+        float sx = p.getInt("cam_invert_x", 0) == 1 ? -1f : 1f;
+        float sy = p.getInt("cam_invert", 0) == 1 ? -1f : 1f;
+        // mouse units: ~180 degrees per 300 dp horizontally, ~90 degrees vertically
+        nativeLook(dx * 1.7f * k * sx, dy * 0.5f * k * sy);
     }
 
     static void connect(final String host, final int port, final String nick) {

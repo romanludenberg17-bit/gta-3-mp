@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.5.1** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
+UDP server. Current version **0.5.2** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
 skins shop, house interiors, roles, custom overlay UI, 3D markers, autostart, swipe camera).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
@@ -152,6 +152,12 @@ AOSP testkey into `tools/cache/` (git-ignored).
    `client/branding/menu_bg.jpg`. `--rus <apk>` puts only the translation (french.gxt slot,
    fonts.txd, libR1 .data) into the user's APK. `client/server.txt` / `--server` = default server.
    Windows: install_autostart.bat (scheduled task + hidden run + power settings), `-ddns url`.
+
+29. **Touch routing (0.5.2)**: the game takes touches for the whole window, so a look view never got
+   a second finger. `TouchRouter` wraps the window callback (java.lang.reflect.Proxy over
+   `Window.Callback`): a finger going down in the look area (when `MP.lookAllowed()`) is cut out of
+   the MotionEvents passed on (actions renumbered, POINTER_DOWN/UP -> DOWN/UP when it is the only
+   other finger); everything else reaches the game unchanged.
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

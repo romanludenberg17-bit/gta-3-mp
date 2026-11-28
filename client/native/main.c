@@ -1738,7 +1738,7 @@ static void car_camera(void *veh)
     float c[3], *src = (float *)(cam + OFF_CCAM_SOURCE);
     ent_get_pos(veh, c);
     float ox = src[0] - c[0], oy = src[1] - c[1];
-    float a = -dx * 0.006f;
+    float a = dx * 0.006f;              /* the 0.5.1 direction (felt right in the car) */
     float ca = cosf(a), sa = sinf(a);
     src[0] = c[0] + ox * ca - oy * sa;
     src[1] = c[1] + ox * sa + oy * ca;
@@ -1778,7 +1778,7 @@ static void *hook_RwFrameUpdateObjects(void *frame)
         if (rwcam && FLD(rwcam, 8, void *) == frame) {     /* RwObject.parent = the frame */
             float *m = (float *)((uint8_t *)frame + RWFRAME_MODELLING);
             float *up = m + 4, *at = m + 8, *pos = m + 12;
-            float back = 1.6f, lift = 0.7f, tilt = 0.10f;
+            float back = 0.6f, lift = 0.45f, tilt = 0.07f;    /* 0.5.0 cut the car, 0.5.1 too far */
             for (int k = 0; k < 3; k++)
                 pos[k] += -at[k] * back + up[k] * lift;
             /* pitch down: rotate at/up around right by `tilt` radians */
