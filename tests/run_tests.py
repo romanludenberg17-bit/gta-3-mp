@@ -40,7 +40,8 @@ def main():
     sh('gcc', *san, '-Wall', '-Wextra', '-Wno-unused-function', '-std=gnu11',
        '-DGTA3MP_JUMP_SLOT=7', '-DGTA3MP_VERSION="test"',
        '-I', t('tests/shim'), '-idirafter', jni_inc, '-o', o('test_client'),
-       t('tests/test_client.c'), t('shared/mpnet.c'), '-ldl', '-lm', '-lpthread')
+       t('tests/test_client.c'), t('client/native/crash.c'), t('shared/mpnet.c'), '-ldl', '-lm',
+       '-lpthread')
     ok = True
     for cmd in ([o('test_net'), o('gta3mp-server')],
                 [o('test_bot'), o('gta3mp-server')],

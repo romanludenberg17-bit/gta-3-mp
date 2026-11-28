@@ -18,17 +18,25 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 
 /**
  * GTA3MP Java side: connection dialog, chat button and the JNI bridge to
  * libgta3mp.so. Called from the patched com.rockstar.gta3.GTA3:
- *   GTA3.<clinit>  -> System.loadLibrary("gta3mp") (right after "R1")
- *   GTA3.onCreate  -> MP.onCreate(this)            (before return)
+ *   GTA3.<clinit>  -> MP.loadNative()   (right after System.loadLibrary("R1"))
+ *   GTA3.onCreate  -> MP.onCreate(this) (before return)
+ *
+ * Crash reporting: uncaught Java exceptions (any thread) and native signals
+ * (libgta3mp crash.c) are written to gta3mp_crash.txt in the external files
+ * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.1.1";
+    public static final String VERSION = "0.1.2";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -37,6 +45,10 @@ public final class MP {
     static native int nativeChat(String text);
     static native String nativeStatus();
     static native void nativeSetTextScale(float scale);
+    static native int nativeIsSafeMode();
+
+    static boolean nativeOk;
+    static String nativeError;
 
     static Activity act;
     static Handler ui;
@@ -44,23 +56,149 @@ public final class MP {
 
     private MP() { }
 
+    /** Guessed before a Context exists: <sdcard>/Android/data/com.rockstar.gta3/files */
+    static File filesDir() {
+        if (act != null) {
+            File d = act.getExternalFilesDir(null);
+            if (d != null) return d;
+        }
+        return new File(android.os.Environment.getExternalStorageDirectory(),
+                "Android/data/com.rockstar.gta3/files");
+    }
+
+    static File crashFile() { return new File(filesDir(), "gta3mp_crash.txt"); }
+    static File safeModeFile() { return new File(filesDir(), "gta3mp_safemode"); }
+
+    /** Called from GTA3.<clinit>; never throws. */
+    public static void loadNative() {
+        installCrashHandler();
+        try {
+            System.loadLibrary("gta3mp");
+            nativeOk = true;
+        } catch (Throwable t) {
+            nativeError = String.valueOf(t);
+        }
+    }
+
+    static void installCrashHandler() {
+        try {
+            final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                public void uncaughtException(Thread th, Throwable e) {
+                    try {
+                        StringWriter sw = new StringWriter();
+                        PrintWriter pw = new PrintWriter(sw);
+                        pw.println("GTA3MP " + VERSION + " Java crash in thread '" + th.getName() + "'");
+                        pw.println(android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                                + ", Android " + android.os.Build.VERSION.RELEASE
+                                + " (API " + android.os.Build.VERSION.SDK_INT + ")");
+                        e.printStackTrace(pw);
+                        pw.flush();
+                        File f = crashFile();
+                        f.getParentFile().mkdirs();
+                        FileOutputStream o = new FileOutputStream(f);
+                        o.write(sw.toString().getBytes("UTF-8"));
+                        o.close();
+                    } catch (Throwable ignored) { }
+                    if (prev != null) prev.uncaughtException(th, e);
+                }
+            });
+        } catch (Throwable ignored) { }
+    }
+
+    static String readFile(File f) {
+        try {
+            FileInputStream in = new FileInputStream(f);
+            byte[] b = new byte[(int) Math.min(f.length(), 8000)];
+            int n = in.read(b);
+            in.close();
+            return new String(b, 0, Math.max(n, 0), "UTF-8");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     public static void onCreate(Activity a) {
         try {
             act = a;
             ui = new Handler(Looper.getMainLooper());
-            File dir = a.getExternalFilesDir(null);
-            if (dir == null) dir = a.getFilesDir();
-            nativeInit(dir.getAbsolutePath());
-            nativeSetTextScale(prefs().getFloat("text_scale", 1.0f));
+            File dir = filesDir();
+            if (nativeOk) {
+                nativeInit(dir.getAbsolutePath());
+                nativeSetTextScale(prefs().getFloat("text_scale", 1.0f));
+            }
             ui.postDelayed(new Runnable() {
-                public void run() { showConnectDialog(); }
+                public void run() {
+                    try { startUi(); } catch (Throwable t) { }
+                }
             }, 2500);
-            ui.postDelayed(new Runnable() {
-                public void run() { ensureChatButton(); ui.postDelayed(this, 5000); }
-            }, 4000);
         } catch (Throwable t) {
             // never break the game because of the multiplayer layer
         }
+    }
+
+    static void startUi() {
+        File cf = crashFile();
+        String crash = cf.exists() ? readFile(cf) : null;
+        if (crash != null) {
+            File old = new File(filesDir(), "gta3mp_crash_prev.txt");
+            old.delete();
+            cf.renameTo(old);
+            showCrashDialog(crash);
+            return;
+        }
+        afterCrashCheck();
+    }
+
+    static void afterCrashCheck() {
+        if (!nativeOk) {
+            toast("GTA3MP: библиотека не загрузилась: " + nativeError);
+            return;
+        }
+        if (nativeIsSafeMode() != 0) {
+            new AlertDialog.Builder(act)
+                .setTitle("GTA3MP — безопасный режим")
+                .setMessage("Мультиплеер отключён (хуки не установлены). Игра работает как оригинал.")
+                .setPositiveButton("Включить мультиплеер (после перезапуска)", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        safeModeFile().delete();
+                        toast("GTA3MP: перезапустите игру");
+                    }
+                })
+                .setNegativeButton("Остаться", null)
+                .show();
+            return;
+        }
+        showConnectDialog();
+        ui.postDelayed(new Runnable() {
+            public void run() {
+                try { ensureChatButton(); } catch (Throwable t) { }
+                ui.postDelayed(this, 5000);
+            }
+        }, 1500);
+    }
+
+    static void showCrashDialog(String crash) {
+        TextView tv = new TextView(act);
+        tv.setText(crash);
+        tv.setTextSize(11);
+        tv.setPadding(30, 20, 30, 20);
+        new AlertDialog.Builder(act)
+            .setTitle("GTA3MP: прошлый запуск завершился вылетом")
+            .setView(tv)
+            .setCancelable(false)
+            .setPositiveButton("Безопасный режим", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    try { new FileOutputStream(safeModeFile()).close(); } catch (Throwable t) { }
+                    toast("GTA3MP: безопасный режим включится после перезапуска игры");
+                }
+            })
+            .setNegativeButton("Продолжить", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    try { afterCrashCheck(); } catch (Throwable t) { }
+                }
+            })
+            .show();
     }
 
     static SharedPreferences prefs() {
@@ -69,7 +207,9 @@ public final class MP {
 
     static void toast(final String s) {
         act.runOnUiThread(new Runnable() {
-            public void run() { Toast.makeText(act, s, Toast.LENGTH_LONG).show(); }
+            public void run() {
+                try { Toast.makeText(act, s, Toast.LENGTH_LONG).show(); } catch (Throwable t) { }
+            }
         });
     }
 
@@ -101,7 +241,8 @@ public final class MP {
                 String.valueOf(p.getFloat("text_scale", 1.0f)),
                 InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         TextView status = new TextView(act);
-        status.setText("GTA3MP " + VERSION + " — статус: " + nativeStatus());
+        status.setText("GTA3MP " + VERSION + " — статус: " + nativeStatus()
+                + "\nОдиночная игра: мультиплеер не вмешивается в игру.");
         root.addView(status);
 
         new AlertDialog.Builder(act)
@@ -131,24 +272,28 @@ public final class MP {
     static void connect(final String host, final int port, final String nick) {
         new Thread(new Runnable() {
             public void run() {
-                String ip = null;
-                try {
-                    for (InetAddress a : InetAddress.getAllByName(host)) {
-                        if (a instanceof Inet4Address) { ip = a.getHostAddress(); break; }
-                    }
-                } catch (Exception e) { }
-                if (ip == null) {
-                    toast("GTA3MP: не удалось найти сервер " + host);
-                    return;
-                }
-                int r = nativeConnect(ip, port, nick);
-                if (r == -2) { toast("GTA3MP: неверный ник (3-23 символа, без пробелов)"); return; }
-                if (r != 0) { toast("GTA3MP: ошибка подключения (" + r + ")"); return; }
-                toast("GTA3MP: подключение к " + host + ":" + port + "...");
-                try { Thread.sleep(4000); } catch (InterruptedException e) { }
-                toast("GTA3MP: " + nativeStatus());
+                try { doConnect(host, port, nick); } catch (Throwable t) { toast("GTA3MP: " + t); }
             }
         }, "gta3mp-connect").start();
+    }
+
+    static void doConnect(final String host, final int port, final String nick) {
+        String ip = null;
+        try {
+            for (InetAddress a : InetAddress.getAllByName(host)) {
+                if (a instanceof Inet4Address) { ip = a.getHostAddress(); break; }
+            }
+        } catch (Exception e) { }
+        if (ip == null) {
+            toast("GTA3MP: не удалось найти сервер " + host);
+            return;
+        }
+        int r = nativeConnect(ip, port, nick);
+        if (r == -2) { toast("GTA3MP: неверный ник (3-23 символа, без пробелов)"); return; }
+        if (r != 0) { toast("GTA3MP: ошибка подключения (" + r + ")"); return; }
+        toast("GTA3MP: подключение к " + host + ":" + port + "...");
+        try { Thread.sleep(4000); } catch (InterruptedException e) { }
+        toast("GTA3MP: " + nativeStatus());
     }
 
     static void ensureChatButton() {

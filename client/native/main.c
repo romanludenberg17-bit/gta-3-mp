@@ -25,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "crash.h"
 #include "game.h"
 #include "../../shared/mpnet.h"
 
@@ -79,6 +80,7 @@ static void *g_r1;              /* dlopen handle of libR1.so */
 static uintptr_t g_r1_base;
 static void **g_ped_pool;       /* &CPools::ms_pPedPool */
 static int g_ok;                /* all symbols resolved and hooks installed */
+static int g_safe_mode;         /* gta3mp_safemode file present: no hooks */
 
 #define RESOLVE(field, name)                                                  \
     do {                                                                      \
@@ -386,9 +388,26 @@ static int build_local_state(mp_state *st)
     return 1;
 }
 
+static int any_remote_ped(void)
+{
+    for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
+        if (g_rp[i].ped)
+            return 1;
+    return 0;
+}
+
 static void mp_frame(void)
 {
     uint64_t now = now_ms();
+    /* single player / not configured: do not touch the game at all */
+    if (mpn_status() == MPN_OFF && !any_remote_ped()) {
+        pthread_mutex_lock(&g_tick_mu);
+        g_last_game_tick = now;
+        mpn_tick(now, NULL);        /* picks up a pending connect request; no game access */
+        pthread_mutex_unlock(&g_tick_mu);
+        return;
+    }
+    STAGE("mp_frame:local");
     mp_state st;
     int have_local = build_local_state(&st);
 
@@ -411,6 +430,7 @@ static void mp_frame(void)
             continue;
         }
         if (want && !r->ped && now >= r->retry_at) {
+            STAGE("mp_frame:spawn");
             spawn(id, m, now);
             continue;
         }
@@ -422,9 +442,11 @@ static void mp_frame(void)
                 r->retry_at = now + 1000;
                 continue;
             }
+            STAGE("mp_frame:apply");
             apply_state(r, m, now);
         }
     }
+    STAGE("game");
     pthread_mutex_unlock(&g_tick_mu);
 }
 
@@ -491,6 +513,9 @@ static void draw_text(float x, float y, const char *s)
 
 static void draw_overlay(void)
 {
+    if (mpn_status() == MPN_OFF)
+        return;                     /* single player: draw nothing */
+    STAGE("overlay");
     float W = (float)G.OS_ScreenGetWidth(), H = (float)G.OS_ScreenGetHeight();
     uint64_t now = now_ms();
     char line[200];
@@ -550,6 +575,7 @@ static void draw_overlay(void)
         draw_text(out.x, out.y, line);
     }
     G.CFont_PopState();
+    STAGE("game");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -560,6 +586,7 @@ static void (*orig_CHud_Draw)(void);
 
 static void hook_CGame_Process(void)
 {
+    STAGE("game");
     orig_CGame_Process();
     mp_frame();
 }
@@ -593,11 +620,13 @@ JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeInit(JNIEnv *env, jclass cls, js
     char path[512], d[480];
     jstr(env, dir, d, sizeof d);
     snprintf(path, sizeof path, "%s/gta3mp.log", d);
+    crash_set_dir(d);
     pthread_mutex_lock(&g_log_mu);
     if (!g_logf)
         g_logf = fopen(path, "w");
     pthread_mutex_unlock(&g_log_mu);
-    mp_log("GTA3MP %s, log file %s, hooks %s", GTA3MP_VERSION, path, g_ok ? "OK" : "FAILED");
+    mp_log("GTA3MP %s, log file %s, hooks %s%s", GTA3MP_VERSION, path, g_ok ? "OK" : "OFF",
+           g_safe_mode ? " (safe mode)" : "");
 }
 
 JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeConnect(JNIEnv *env, jclass cls, jstring ip,
@@ -650,13 +679,53 @@ JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetTextScale(JNIEnv *env, jclass
         g_text_scale = s;
 }
 
+/* <external storage>/Android/data/<package>/files, from /proc/self/cmdline */
+static void default_files_dir(char *out, size_t cap)
+{
+    char pkg[128] = "com.rockstar.gta3";
+    FILE *f = fopen("/proc/self/cmdline", "r");
+    if (f) {
+        size_t n = fread(pkg, 1, sizeof pkg - 1, f);
+        pkg[n] = 0;
+        fclose(f);
+        char *colon = strchr(pkg, ':');      /* "pkg:service" processes */
+        if (colon)
+            *colon = 0;
+        if (!pkg[0])
+            snprintf(pkg, sizeof pkg, "com.rockstar.gta3");
+    }
+    snprintf(out, cap, "/storage/emulated/0/Android/data/%s/files", pkg);
+}
+
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeIsSafeMode(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return g_safe_mode;
+}
+
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
 {
     (void)vm;
     (void)reserved;
+    char dir[256], path[320];
+    STAGE("JNI_OnLoad");
+    default_files_dir(dir, sizeof dir);
+    crash_init(dir);
+    snprintf(path, sizeof path, "%s/gta3mp.log", dir);
+    g_logf = fopen(path, "w");
     mpn_log = mp_log;
-    mp_log("GTA3MP %s loading", GTA3MP_VERSION);
+    mp_log("GTA3MP %s loading (dir %s)", GTA3MP_VERSION, dir);
+    snprintf(path, sizeof path, "%s/gta3mp_safemode", dir);
+    if (access(path, F_OK) == 0) {
+        g_safe_mode = 1;
+        mp_log("safe mode: %s exists, no hooks installed", path);
+        STAGE("game");
+        return JNI_VERSION_1_6;
+    }
+    STAGE("JNI_OnLoad:resolve");
     if (game_resolve() == 0) {
+        STAGE("JNI_OnLoad:hooks");
         build_remote_vtable();
         int e = 0;
         e |= got_hook("_ZN5CGame7ProcessEv", (void *)hook_CGame_Process, (void **)&orig_CGame_Process);
@@ -670,5 +739,6 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
     }
     mp_log("init %s (libR1 base %p)", g_ok ? "OK" : "FAILED - multiplayer disabled",
            (void *)g_r1_base);
+    STAGE("game");
     return JNI_VERSION_1_6;
 }

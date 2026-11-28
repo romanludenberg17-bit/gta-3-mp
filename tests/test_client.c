@@ -232,6 +232,37 @@ static int test_got_hook(const char *fake_lib)
 }
 int repl(void) { return 2; }
 
+/* the crash reporter must write gta3mp_crash.txt and still let the process die */
+static int test_crash_report(void)
+{
+    char dir[] = "/tmp/gta3mp_crash_XXXXXX";
+    CHECK(mkdtemp(dir));
+    pid_t p = fork();
+    if (p == 0) {
+        signal(SIGSEGV, SIG_DFL);     /* previous handler = default (not ASan's) */
+        crash_init(dir);
+        STAGE("unit-test");
+        volatile int *np = NULL;
+        *np = 1;
+        _exit(0);
+    }
+    int st;
+    waitpid(p, &st, 0);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+    char path[256], buf[2048] = {0};
+    snprintf(path, sizeof path, "%s/gta3mp_crash.txt", dir);
+    FILE *f = fopen(path, "r");
+    CHECK(f);
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    CHECK(strstr(buf, "signal 11 (SIGSEGV)") && strstr(buf, "stage: unit-test"));
+    unlink(path);
+    rmdir(dir);
+    printf("  crash report: OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
@@ -241,7 +272,7 @@ int main(int argc, char **argv)
     g_test_verbose = getenv("VERBOSE") != NULL;
     mpn_log = mp_log;
     setup_fake_game();
-    if (test_got_hook(argv[2]))
+    if (test_got_hook(argv[2]) || test_crash_report())
         return 1;
 
     srand((unsigned)getpid());

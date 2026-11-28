@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.1.1** (on-foot sync + chat; Windows server package).
+UDP server. Current version **0.1.2** (on-foot sync + chat; Windows server package; crash reporter).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -23,7 +23,8 @@ AOSP testkey into `tools/cache/` (git-ignored).
 1. **Signing key** = public AOSP `testkey` (cert sha256 `A40DA80A…F5DC`), same as the user's
    "GTA-III-v1.9-patched" APK, so updates install in place and keep `Android/data` game files.
    The build verifies the signature with apksig and fails if the cert differs.
-2. **Injection**: `GTA3.<clinit>` loads `gta3mp` right after `R1`; `GTA3.onCreate` calls
+2. **Injection**: `GTA3.<clinit>` calls `MP.loadNative()` right after loading `R1` (installs the
+   Java crash handler, loads libgta3mp.so, never throws); `GTA3.onCreate` calls
    `com.gta3mp.MP.onCreate(Activity)` before its final `return-void`. `patch_smali` asserts the
    exact patterns. `lib/armeabi-v7a` is removed (MP is arm64 only).
 3. **Hooks** are GOT (JUMP_SLOT) patches in libR1: `CGame::Process` (game tick → `mp_frame`) and
@@ -49,6 +50,10 @@ AOSP testkey into `tools/cache/` (git-ignored).
    wine does not run in the cloud container, so the .exe is only cross-compiled there.
 
 ## 4. Diagnostics
+Crashes: `client/native/crash.c` (signals) and `MP.installCrashHandler` (Java) write
+`<files>/gta3mp_crash.txt` with signal, pc/lr as lib+offset and the last `STAGE()`; the next start
+shows it and offers safe mode (`gta3mp_safemode` file → JNI_OnLoad installs no hooks). While the
+client is offline (MPN_OFF) `mp_frame`/overlay do not touch the game at all.
 Client log: `<getExternalFilesDir>/gta3mp.log` (= `Android/data/com.rockstar.gta3/files/`) and
 logcat tag `GTA3MP`. Server logs joins/leaves/chat to stdout. `gta3mp-server -bot` adds a
 circling test player for single-device testing.

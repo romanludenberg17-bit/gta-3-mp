@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.1.1'
+VERSION_NAME = '0.1.2'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
@@ -59,9 +59,9 @@ def patch_smali(path):
                '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n')
     if s.count(load_r1) != 1:
         sys.exit('GTA3.smali: loadLibrary("R1") pattern not found - unsupported APK')
+    # MP.loadNative() installs the crash handler and loads libgta3mp.so without throwing
     s = s.replace(load_r1, load_r1 +
-                  '\n    const-string v0, "gta3mp"\n\n'
-                  '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n')
+                  '\n    invoke-static {}, Lcom/gta3mp/MP;->loadNative()V\n')
 
     m = re.search(r'\.method public onCreate\(Landroid/os/Bundle;\)V\n(.*?)\.end method', s, re.S)
     if not m:
@@ -86,7 +86,8 @@ def build_native(ndk):
         f'-DGTA3MP_VERSION="{VERSION_NAME}"',
         '-Wl,-z,max-page-size=16384', '-Wl,--gc-sections', '-Wl,-z,relro,-z,now',
         '-o', out,
-        os.path.join(ROOT, 'client/native/main.c'), os.path.join(ROOT, 'shared/mpnet.c'),
+        os.path.join(ROOT, 'client/native/main.c'), os.path.join(ROOT, 'client/native/crash.c'),
+        os.path.join(ROOT, 'shared/mpnet.c'),
         '-llog', '-ldl', '-lm')
     run(os.path.join(ndk, 'toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'), '--strip-unneeded', out)
     return out
@@ -194,7 +195,7 @@ def main():
         for need in ('classes.dex', 'classes2.dex', 'lib/arm64-v8a/libR1.so', 'lib/arm64-v8a/libgta3mp.so'):
             assert need in names, need
         dex = z.read('classes.dex')
-        assert b'gta3mp' in dex and b'Lcom/gta3mp/MP;' in dex, 'smali patch missing'
+        assert b'loadNative' in dex and b'Lcom/gta3mp/MP;' in dex, 'smali patch missing'
     needed = subprocess.check_output(['readelf', '-d', so], text=True)
     libs = sorted(re.findall(r'Shared library: \[(.+?)\]', needed))
     assert libs == ['libc.so', 'libdl.so', 'liblog.so', 'libm.so'], libs

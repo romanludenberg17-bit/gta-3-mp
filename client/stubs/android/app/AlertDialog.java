@@ -10,5 +10,6 @@ public class AlertDialog extends Dialog {
         public Builder setNegativeButton(CharSequence t, android.content.DialogInterface.OnClickListener l) { throw new RuntimeException(); }
         public Builder setNeutralButton(CharSequence t, android.content.DialogInterface.OnClickListener l) { throw new RuntimeException(); }
         public AlertDialog show() { throw new RuntimeException(); }
+        public AlertDialog create() { throw new RuntimeException(); }
     }
 }
