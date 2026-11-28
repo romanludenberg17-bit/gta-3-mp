@@ -679,8 +679,13 @@ static void draw_overlay(void)
     }
     if ((last_status == MPN_CONNECTING || last_status == MPN_LOST) && now - status_since > 8000) {
         font_begin(0.7f, rgba(255, 140, 140, 255));
-        draw_text(W * 0.01f, H * 0.005f + H / 448.f * g_text_scale * 11.f,
-                  "No answer from the server. Same Wi-Fi as the server PC? Use its LAN IP (192.168.x.x)");
+        snprintf(line, sizeof line,
+                 mpn_rx_count == 0
+                     ? "No answer from the server (sent %u, received %u). Same Wi-Fi as the server "
+                       "PC? Use its LAN IP 192.168.x.x"
+                     : "Server packets arrive but no welcome (sent %u, received %u): update the server",
+                 mpn_tx_count, mpn_rx_count);
+        draw_text(W * 0.01f, H * 0.005f + H / 448.f * g_text_scale * 11.f, line);
     }
 
     /* chat: newest at the bottom, fades after 30 s */

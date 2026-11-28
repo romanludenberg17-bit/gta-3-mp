@@ -195,6 +195,8 @@ static void handle_join(const struct sockaddr_in *from, const pkt_c_join *j)
     }
 
     int id = find_client(from);
+    if (id >= 0)
+        g_cl[id].last_seen = now_ms();     /* repeated JOIN = WELCOME got lost, still alive */
     if (id < 0) {
         for (int i = 0; i < g_max; i++) {
             if (g_cl[i].used && strcmp(g_cl[i].nick, nick) == 0) {
@@ -468,19 +470,37 @@ static BOOL WINAPI on_console_event(DWORD ev)
 
 static upnp_t g_upnp;
 
-static void print_banner(int port, int use_upnp, int ask_ip)
+static char g_route_ip[46];   /* address the OS uses for the internet (VPN shows here) */
+static char g_bind_ip[46];    /* address the server socket is bound to ("" = any) */
+static int  g_upnp_ok;
+static char g_upnp_err[160];
+
+/* Runs before the socket is bound: UPnP tells which local address the router
+ * forwards to; binding to it makes Windows send the replies through the same
+ * adapter (a VPN or a second adapter would otherwise get them, and the
+ * player's NAT drops replies coming from another address). */
+static void net_setup(int port, int use_upnp)
 {
-    char lan[46], pub[46] = "", err[160] = "";
-    net_lan_ip(lan, sizeof lan);
-    int upnp_ok = 0;
+    net_lan_ip(g_route_ip, sizeof g_route_ip);
     if (use_upnp) {
         logf_("UPnP: opening UDP port %d on the router...", port);
-        upnp_ok = upnp_open_port(&g_upnp, port, "GTA3MP Server", err, sizeof err) == 0;
+        g_upnp_ok = upnp_open_port(&g_upnp, port, "GTA3MP Server", g_upnp_err, sizeof g_upnp_err) == 0;
+        if (g_upnp_ok && !g_bind_ip[0] && g_upnp.local_ip[0] && strcmp(g_upnp.local_ip, "0.0.0.0"))
+            snprintf(g_bind_ip, sizeof g_bind_ip, "%s", g_upnp.local_ip);
     }
-    if (ask_ip)
-        net_public_ip(pub, sizeof pub);
-    if (!pub[0] && g_upnp.external_ip[0])
+}
+
+static void print_banner(int port, int use_upnp, int ask_ip)
+{
+    char lan[46], pub[46] = "", err[160];
+    snprintf(lan, sizeof lan, "%s", g_bind_ip[0] ? g_bind_ip : g_route_ip);
+    snprintf(err, sizeof err, "%s", g_upnp_err);
+    int upnp_ok = g_upnp_ok;
+    /* the router's own address is the reliable one; the web check goes through a VPN */
+    if (upnp_ok && g_upnp.external_ip[0] && !net_ip_is_private(g_upnp.external_ip))
         snprintf(pub, sizeof pub, "%s", g_upnp.external_ip);
+    else if (ask_ip)
+        net_public_ip(pub, sizeof pub);
 
     printf("\n==============================================================\n");
     printf("  Сервер GTA3MP \"%s\" запущен (UDP порт %d)\n\n", g_name, port);
@@ -496,11 +516,6 @@ static void print_banner(int port, int use_upnp, int ask_ip)
                        "    белый IP, из интернета к вам НЕ подключатся.\n"
                        "    Используйте playit.gg (см. README.txt).\n",
                        g_upnp.external_ip);
-            else if (pub[0] && g_upnp.external_ip[0] && strcmp(pub, g_upnp.external_ip) != 0)
-                printf("  ! Адрес роутера %s не совпадает с внешним %s:\n"
-                       "    перед роутером ещё один NAT, из интернета, скорее всего,\n"
-                       "    НЕ подключатся. Используйте playit.gg (см. README.txt).\n",
-                       g_upnp.external_ip, pub);
             else
                 printf("  Друзья из интернета подключаются по адресу из строки выше.\n");
         } else {
@@ -510,9 +525,31 @@ static void print_banner(int port, int use_upnp, int ask_ip)
                    err, port, lan[0] ? lan : "этот ПК");
         }
     }
+    if (g_bind_ip[0] && g_route_ip[0] && strcmp(g_bind_ip, g_route_ip) != 0)
+        printf("\n  ! На ПК включён VPN или второй сетевой адаптер (интернет идёт через %s).\n"
+               "    Сервер отвечает игрокам через %s (роутер), так что VPN можно не выключать.\n",
+               g_route_ip, g_bind_ip);
     printf("\n  Консоль: текст = сообщение в чат, /list - игроки, /kick <id>, /quit\n");
     printf("==============================================================\n\n");
     fflush(stdout);
+}
+
+static sock_t open_server_socket(int port)
+{
+    sock_t sk = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sk == SOCK_INVALID)
+        return SOCK_INVALID;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if ((g_bind_ip[0] && inet_pton(AF_INET, g_bind_ip, &a.sin_addr) != 1) ||
+        bind(sk, (struct sockaddr *)&a, sizeof a) != 0) {
+        sock_close(sk);
+        return SOCK_INVALID;
+    }
+    return sk;
 }
 
 int main(int argc, char **argv)
@@ -533,8 +570,10 @@ int main(int argc, char **argv)
             use_upnp = 1;
         } else if (!strcmp(argv[i], "-noip")) {
             ask_ip = 0;
+        } else if (!strcmp(argv[i], "-bind") && i + 1 < argc) {
+            snprintf(g_bind_ip, sizeof g_bind_ip, "%s", argv[++i]);
         } else {
-            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot] [-upnp] [-noip]\n",
+            fprintf(stderr, "usage: %s [-p port] [-n name] [-m max_players] [-bot] [-upnp] [-noip] [-bind ip]\n",
                     argv[0]);
             return 1;
         }
@@ -554,21 +593,21 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    g_sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (g_sock == SOCK_INVALID) {
-        perror("socket");
-        return 1;
+    net_setup(port, use_upnp);
+    g_sock = open_server_socket(port);
+    if (g_sock == SOCK_INVALID && g_bind_ip[0]) {
+        /* the address vanished (DHCP change?): fall back to all addresses */
+        logf_("cannot bind to %s, listening on all addresses", g_bind_ip);
+        g_bind_ip[0] = 0;
+        g_sock = open_server_socket(port);
     }
-    struct sockaddr_in a = {0};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons((uint16_t)port);
-    if (bind(g_sock, (struct sockaddr *)&a, sizeof a) != 0) {
+    if (g_sock == SOCK_INVALID) {
         fprintf(stderr, "cannot bind UDP port %d (already in use? another server running?)\n", port);
         return 1;
     }
     sock_nonblock(g_sock);
-    logf_("GTA3MP server '%s' listening on UDP %d (protocol v%d, max %d players)", g_name, port,
+    logf_("GTA3MP server '%s' listening on UDP %s:%d (protocol v%d, max %d players)", g_name,
+          g_bind_ip[0] ? g_bind_ip : "*", port,
           GTA3MP_PROTO_VERSION, g_max);
 
     print_banner(port, use_upnp, ask_ip);

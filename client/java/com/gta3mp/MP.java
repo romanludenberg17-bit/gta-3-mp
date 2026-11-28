@@ -36,7 +36,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.1.6";
+    public static final String VERSION = "0.1.7";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);

@@ -107,6 +107,7 @@ def main():
     check(f'UPnP: порт {port} открыт' in text, 'UPnP success reported')
     check('DeletePortMapping' in actions, 'mapping removed on /quit')
     check('server stopped' in text, 'clean shutdown')
+    check(f'listening on UDP 127.0.0.1:{port}' in text, 'socket bound to the router-facing address')
     if not ok:
         print(text)
     print('test_upnp:', 'PASS' if ok else 'FAIL')

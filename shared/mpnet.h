@@ -42,6 +42,8 @@ typedef struct {
 
 extern mpn_remote_t mpn_remote[GTA3MP_MAX_PLAYERS];
 extern int  mpn_my_id;
+extern uint32_t mpn_tx_count;   /* packets sent since the last (re)connect */
+extern uint32_t mpn_rx_count;   /* valid packets received since the last (re)connect */
 extern char mpn_server_name[32];
 extern int  mpn_deny_reason;
 extern char mpn_kick_reason[64];

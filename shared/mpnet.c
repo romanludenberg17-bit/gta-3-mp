@@ -19,6 +19,7 @@
 
 mpn_remote_t mpn_remote[GTA3MP_MAX_PLAYERS];
 int  mpn_my_id = -1;
+uint32_t mpn_tx_count, mpn_rx_count;
 char mpn_server_name[32];
 int  mpn_deny_reason;
 char mpn_kick_reason[64];
@@ -70,8 +71,8 @@ static void chat_push(uint8_t from, const char *text, uint64_t t)
 
 static void sendp(const void *p, size_t n)
 {
-    if (g_sock >= 0)
-        sendto(g_sock, p, n, 0, (const struct sockaddr *)&g_srv, sizeof g_srv);
+    if (g_sock >= 0 && sendto(g_sock, p, n, 0, (const struct sockaddr *)&g_srv, sizeof g_srv) > 0)
+        mpn_tx_count++;
 }
 
 static void close_sock(void)
@@ -175,6 +176,8 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
     if (h->magic != GTA3MP_PROTO_MAGIC)
         return;
     g_last_rx = now;
+    if (mpn_rx_count++ == 0)
+        LOG("first packet from the server received (type %d)", h->type);
 
     switch (h->type) {
     case PKT_S_WELCOME: {
@@ -318,6 +321,7 @@ void mpn_tick(uint64_t now, const mp_state *local)
             sendp(&l, sizeof l);
         }
         reset_session();
+        mpn_tx_count = mpn_rx_count = 0;
         if (open_sock() == 0) {
             g_status = MPN_CONNECTING;
             g_next_join = 0;
