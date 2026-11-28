@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.1.5** (on-foot sync + chat; Windows server package; crash reporter).
+UDP server. Current version **0.1.6** (on-foot sync + chat; Windows server package; crash reporter).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -51,6 +51,13 @@ AOSP testkey into `tools/cache/` (git-ignored).
    env `GTA3MP_UPNP_LOCATION`/`GTA3MP_PUBLIC_IP_URL` overrides for tests). Windows launcher
    `.bat`/`README.txt` in `server/windows/` are UTF-8 with CRLF and start with `chcp 65001`.
    wine does not run in the cloud container, so the .exe is only cross-compiled there.
+
+11. **Free roam (online mode)**: `nativeSetFreeroam(1|2)` arms it; on the first frame with a new
+   player ped `freeroam_takeover()` deletes a running cutscene, teleports to the Portland
+   hospital/police restart point (coords from the game's main.scm, opcodes 016C/016D), restores
+   camera/fade/HUD/controls (`CPlayerInfo::MakePlayerSafe(false)` + CPad+0xdf = 0) and registers
+   the restart points; from then on `hook_CTheScripts_Process` skips all story scripts for that
+   ped. Story mode (0) leaves the game untouched.
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

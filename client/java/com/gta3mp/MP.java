@@ -36,7 +36,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.1.5";
+    public static final String VERSION = "0.1.6";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -47,6 +47,7 @@ public final class MP {
     static native void nativeSetTextScale(float scale);
     static native int nativeIsSafeMode();
     static native int nativeGameRunning();
+    static native void nativeSetFreeroam(int spawn);
 
     static boolean nativeOk;
     static String nativeError;
@@ -188,11 +189,21 @@ public final class MP {
                 .show();
             return;
         }
+        // Online mode remembered from last time: connect right away, without a dialog.
+        // Free roam is armed before "New game", so the story intro never starts.
+        final SharedPreferences p = prefs();
+        final boolean auto = p.getInt("online", 0) == 1 && p.getString("host", "").length() > 0;
+        if (auto) {
+            goOnline(p.getString("host", ""), p.getInt("port", 7777), p.getString("nick", ""),
+                    p.getInt("spawn", 1));
+            toast("GTA3MP: онлайн, сервер " + p.getString("host", "") + ":" + p.getInt("port", 7777)
+                    + ". Начните новую игру или загрузите сохранение. Настройки — долгое нажатие на «Чат».");
+        }
         // No modal dialog while the game is loading (focus changes during loading are
-        // risky): the connect dialog appears once the player is in the world.
+        // risky): the first-time connect dialog appears once the player is in the world.
         // Long-press on "Чат" opens it at any time.
         ui.postDelayed(new Runnable() {
-            boolean asked;
+            boolean asked = auto;
             public void run() {
                 try {
                     ensureChatButton();
@@ -266,12 +277,16 @@ public final class MP {
                 p.getString("host", ""), InputType.TYPE_CLASS_TEXT);
         final EditText port = field(root, "Порт",
                 String.valueOf(p.getInt("port", 7777)), InputType.TYPE_CLASS_NUMBER);
+        final EditText spawn = field(root, "Точка появления (Портленд): 1 — больница, 2 — полицейский участок",
+                String.valueOf(p.getInt("spawn", 1)), InputType.TYPE_CLASS_NUMBER);
         final EditText scale = field(root, "Размер текста MP (1.0 = обычный)",
                 String.valueOf(p.getFloat("text_scale", 1.0f)),
                 InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         TextView status = new TextView(act);
         status.setText("GTA3MP " + VERSION + " — статус: " + nativeStatus()
-                + "\nОдиночная игра: мультиплеер не вмешивается в игру.");
+                + "\nОнлайн: без сюжета, появление в выбранной точке."
+                + "\nОдиночная игра: обычный сюжет, мультиплеер не вмешивается."
+                + "\nВ той же Wi-Fi, что и ПК с сервером, вводите его локальный IP (192.168.x.x).");
         root.addView(status);
 
         new AlertDialog.Builder(act)
@@ -289,13 +304,27 @@ public final class MP {
                     prefs().edit().putString("nick", n).putString("host", h)
                         .putInt("port", prt).putFloat("text_scale", sc).commit();
                     nativeSetTextScale(sc);
-                    connect(h, prt, n);
+                    int sp = 1;
+                    try { sp = Integer.parseInt(spawn.getText().toString().trim()); } catch (Exception e) { }
+                    if (sp != 2) sp = 1;
+                    prefs().edit().putInt("online", 1).putInt("spawn", sp).commit();
+                    goOnline(h, prt, n, sp);
                 }
             })
             .setNegativeButton("Одиночная игра", new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) { nativeDisconnect(); }
+                public void onClick(DialogInterface d, int w) {
+                    prefs().edit().putInt("online", 0).commit();
+                    nativeSetFreeroam(0);
+                    nativeDisconnect();
+                }
             })
             .show();
+    }
+
+    /** Online mode = free roam (story scripts paused, spawn point) + connect. */
+    static void goOnline(String host, int port, String nick, int spawn) {
+        nativeSetFreeroam(spawn);
+        connect(host, port, nick);
     }
 
     static void connect(final String host, final int port, final String nick) {

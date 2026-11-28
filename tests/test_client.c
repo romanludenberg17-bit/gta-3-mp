@@ -93,6 +93,26 @@ static _Bool f_calc(const RwV3d *in, RwV3d *out, float *w, float *h, _Bool fc)
     *w = *h = 1;
     return 1;
 }
+/* free-roam fakes */
+static int n_scripts, n_cutdel, n_safe, n_fade, n_addhosp, n_addpol, n_scene;
+static uint8_t fake_cam[0x10000], fake_pad[0x100], fake_players[4 * 0x178], fake_focus;
+static uint8_t fake_cut_running = 1, fake_hud;
+static uint16_t fake_nhosp, fake_npol;
+static float fake_hosp[24], fake_pol[24];
+static void f_scripts(void) { n_scripts++; }
+static void f_cutdel(void) { n_cutdel++; fake_cut_running = 0; }
+static void f_safe(void *info, _Bool safe) { (void)info; if (!safe) n_safe++; }
+static void *f_getpad(int i) { (void)i; return fake_pad; }
+static void f_addhosp(const float *p, float h) { (void)h; memcpy(&fake_hosp[fake_nhosp++ * 3], p, 12); n_addhosp++; }
+static void f_addpol(const float *p, float h) { (void)h; memcpy(&fake_pol[fake_npol++ * 3], p, 12); n_addpol++; }
+static void f_scene(const float *p) { (void)p; n_scene++; }
+static float f_groundz(float x, float y) { (void)x; (void)y; return 14.0f; }
+static void f_cam(void *c) { assert(c == fake_cam); }
+static void f_fadecol(void *c, uint8_t r, uint8_t g, uint8_t b) { (void)c; (void)r; (void)g; (void)b; }
+static void f_fade(void *c, float t, short d) { (void)c; (void)t; if (d == 1) n_fade++; }
+static void f_clock(uint8_t h, uint8_t m) { (void)h; (void)m; }
+static void f_wanted(void *p, int l) { (void)p; (void)l; }
+
 static void f_a2u(const char *a, uint16_t *u) { while ((*u++ = (uint8_t)*a++)) ; }
 static int f_w(void) { return 2400; }
 static int f_h(void) { return 1080; }
@@ -144,6 +164,31 @@ static void setup_fake_game(void)
     G.AsciiToUnicode = f_a2u;
     G.OS_ScreenGetWidth = f_w;
     G.OS_ScreenGetHeight = f_h;
+    G.CTheScripts_Process = f_scripts;
+    orig_CTheScripts_Process = f_scripts;
+    G.CCutsceneMgr_DeleteCutsceneData = f_cutdel;
+    G.CPlayerInfo_MakePlayerSafe = f_safe;
+    G.CPad_GetPad = f_getpad;
+    G.CRestart_AddHospitalRestartPoint = f_addhosp;
+    G.CRestart_AddPoliceRestartPoint = f_addpol;
+    G.CStreaming_LoadScene = f_scene;
+    G.CWorld_FindGroundZForCoord = f_groundz;
+    G.CCamera_SetWideScreenOff = f_cam;
+    G.CCamera_Restore = f_cam;
+    G.CCamera_SetBehindPlayer = f_cam;
+    G.CCamera_SetFadeColour = f_fadecol;
+    G.CCamera_Fade = f_fade;
+    G.CClock_SetGameClock = f_clock;
+    G.CPlayerPed_SetWantedLevel = f_wanted;
+    G.TheCamera = fake_cam;
+    G.CCutsceneMgr_ms_running = &fake_cut_running;
+    G.CHud_m_Wants_To_Draw_Hud = &fake_hud;
+    G.CRestart_NumberOfHospitalRestarts = &fake_nhosp;
+    G.CRestart_NumberOfPoliceRestarts = &fake_npol;
+    G.CRestart_HospitalRestartPoints = fake_hosp;
+    G.CRestart_PoliceRestartPoints = fake_pol;
+    G.CWorld_Players = fake_players;
+    G.CWorld_PlayerInFocus = &fake_focus;
     build_remote_vtable();
     float lp[3] = {10, 20, 30};
     ent_set_pos(local_ped, lp);
@@ -235,6 +280,41 @@ static int test_got_hook(const char *fake_lib)
 }
 int repl(void) { return 2; }
 
+static int test_freeroam(void)
+{
+    /* story mode: scripts run, nothing happens */
+    hook_CTheScripts_Process();
+    CHECK(n_scripts == 1);
+    float before[3];
+    ent_get_pos(local_ped, before);
+    Java_com_gta3mp_MP_nativeSetFreeroam(NULL, NULL, 1);
+    fake_pad[OFF_PAD_DISABLE_CTL] = 0x20;
+    mp_frame();
+    float p[3];
+    ent_get_pos(local_ped, p);
+    CHECK(p[0] == SPAWN_HOSPITAL_X && p[1] == SPAWN_HOSPITAL_Y);
+    CHECK(n_cutdel == 1 && n_scene == 1 && n_fade == 1 && n_safe == 1 && fake_hud == 1);
+    CHECK(fake_pad[OFF_PAD_DISABLE_CTL] == 0);
+    CHECK(n_addhosp == 1 && n_addpol == 1);
+    hook_CTheScripts_Process();
+    CHECK(n_scripts == 1);                    /* frozen */
+    mp_frame();                               /* no second takeover for the same ped */
+    CHECK(n_scene == 1);
+    /* switching the spawn re-runs the takeover; restart points are not duplicated */
+    Java_com_gta3mp_MP_nativeSetFreeroam(NULL, NULL, 2);
+    mp_frame();
+    ent_get_pos(local_ped, p);
+    CHECK(p[0] == SPAWN_POLICE_X && p[2] == 15.0f && n_scene == 2);
+    CHECK(n_addhosp == 1 && n_addpol == 1);
+    /* back to story: scripts run again */
+    Java_com_gta3mp_MP_nativeSetFreeroam(NULL, NULL, 0);
+    hook_CTheScripts_Process();
+    CHECK(n_scripts == 2);
+    ent_set_pos(local_ped, before);
+    printf("  free roam: OK\n");
+    return 0;
+}
+
 /* the crash reporter must write gta3mp_crash.txt and still let the process die */
 static int test_crash_report(void)
 {
@@ -275,7 +355,7 @@ int main(int argc, char **argv)
     g_test_verbose = getenv("VERBOSE") != NULL;
     mpn_log = mp_log;
     setup_fake_game();
-    if (test_got_hook(argv[2]) || test_crash_report())
+    if (test_got_hook(argv[2]) || test_crash_report() || test_freeroam())
         return 1;
 
     srand((unsigned)getpid());

@@ -140,6 +140,30 @@ static int game_resolve(void)
     RESOLVE(AsciiToUnicode, "_Z14AsciiToUnicodePKcPt");
     RESOLVE(OS_ScreenGetWidth, "_Z17OS_ScreenGetWidthv");
     RESOLVE(OS_ScreenGetHeight, "_Z18OS_ScreenGetHeightv");
+    RESOLVE(CTheScripts_Process, "_ZN11CTheScripts7ProcessEv");
+    RESOLVE(CCutsceneMgr_DeleteCutsceneData, "_ZN12CCutsceneMgr18DeleteCutsceneDataEv");
+    RESOLVE(CPlayerInfo_MakePlayerSafe, "_ZN11CPlayerInfo14MakePlayerSafeEb");
+    RESOLVE(CPad_GetPad, "_ZN4CPad6GetPadEi");
+    RESOLVE(CRestart_AddHospitalRestartPoint, "_ZN8CRestart23AddHospitalRestartPointERK7CVectorf");
+    RESOLVE(CRestart_AddPoliceRestartPoint, "_ZN8CRestart21AddPoliceRestartPointERK7CVectorf");
+    RESOLVE(CStreaming_LoadScene, "_ZN10CStreaming9LoadSceneERK7CVector");
+    RESOLVE(CWorld_FindGroundZForCoord, "_ZN6CWorld19FindGroundZForCoordEff");
+    RESOLVE(CCamera_SetWideScreenOff, "_ZN7CCamera16SetWideScreenOffEv");
+    RESOLVE(CCamera_Restore, "_ZN7CCamera7RestoreEv");
+    RESOLVE(CCamera_SetBehindPlayer, "_ZN7CCamera48SetCameraDirectlyBehindForFollowPed_CamOnAStringEv");
+    RESOLVE(CCamera_SetFadeColour, "_ZN7CCamera13SetFadeColourEhhh");
+    RESOLVE(CCamera_Fade, "_ZN7CCamera4FadeEfs");
+    RESOLVE(CClock_SetGameClock, "_ZN6CClock12SetGameClockEhh");
+    RESOLVE(CPlayerPed_SetWantedLevel, "_ZN10CPlayerPed14SetWantedLevelEi");
+    RESOLVE(TheCamera, "TheCamera");
+    RESOLVE(CCutsceneMgr_ms_running, "_ZN12CCutsceneMgr10ms_runningE");
+    RESOLVE(CHud_m_Wants_To_Draw_Hud, "_ZN4CHud19m_Wants_To_Draw_HudE");
+    RESOLVE(CRestart_NumberOfHospitalRestarts, "_ZN8CRestart24NumberOfHospitalRestartsE");
+    RESOLVE(CRestart_NumberOfPoliceRestarts, "_ZN8CRestart22NumberOfPoliceRestartsE");
+    RESOLVE(CRestart_HospitalRestartPoints, "_ZN8CRestart21HospitalRestartPointsE");
+    RESOLVE(CRestart_PoliceRestartPoints, "_ZN8CRestart19PoliceRestartPointsE");
+    RESOLVE(CWorld_Players, "_ZN6CWorld7PlayersE");
+    RESOLVE(CWorld_PlayerInFocus, "_ZN6CWorld13PlayerInFocusE");
     RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
     g_ped_pool = dlsym(g_r1, "_ZN6CPools11ms_pPedPoolE");
     if (!g_ped_pool) {
@@ -394,6 +418,100 @@ static int build_local_state(mp_state *st)
     return 1;
 }
 
+/* ---------------------------------------------------------------------- */
+/* free-roam mode: no story, spawn at a Portland restart point              */
+/* ---------------------------------------------------------------------- */
+static volatile int g_freeroam_spawn;    /* 0 = story (off), 1 = hospital, 2 = police */
+static void *volatile g_freeroam_ped;    /* player ped the takeover was done for */
+
+static void add_restart(int police, const float *pos, float heading)
+{
+    uint16_t *count = police ? G.CRestart_NumberOfPoliceRestarts : G.CRestart_NumberOfHospitalRestarts;
+    const float *pts = police ? G.CRestart_PoliceRestartPoints : G.CRestart_HospitalRestartPoints;
+    if (*count >= MAX_RESTARTS)
+        return;
+    for (int i = 0; i < *count; i++) {
+        float dx = pts[i * 3] - pos[0], dy = pts[i * 3 + 1] - pos[1];
+        if (dx * dx + dy * dy < 25.f)
+            return;                                  /* already registered */
+    }
+    if (police)
+        G.CRestart_AddPoliceRestartPoint(pos, heading);
+    else
+        G.CRestart_AddHospitalRestartPoint(pos, heading);
+}
+
+/* Freeze the story scripts (hook_CTheScripts_Process) and put the player at the
+ * spawn point with a normal camera and controls. Runs once per player ped
+ * (new game / loaded save create a new one). */
+static void freeroam_takeover(void *ped)
+{
+    STAGE("freeroam");
+    int police = g_freeroam_spawn == 2;
+    float pos[3] = {SPAWN_HOSPITAL_X, SPAWN_HOSPITAL_Y, SPAWN_HOSPITAL_Z};
+    float heading = SPAWN_HOSPITAL_H;
+    if (police) {
+        pos[0] = SPAWN_POLICE_X;
+        pos[1] = SPAWN_POLICE_Y;
+        pos[2] = 15.0f;
+        heading = SPAWN_POLICE_H;
+    }
+    mp_log("free roam: takeover, spawn %s", police ? "police" : "hospital");
+
+    if (*G.CCutsceneMgr_ms_running) {
+        mp_log("free roam: stopping cutscene");
+        G.CCutsceneMgr_DeleteCutsceneData();
+    }
+    G.CStreaming_LoadScene(pos);
+    if (police) {
+        float z = G.CWorld_FindGroundZForCoord(pos[0], pos[1]);
+        if (z > -50.f && z < 200.f)
+            pos[2] = z + 1.0f;
+    }
+    if (FLD(ped, OFF_PED_INVEHICLE, uint8_t) == 0)
+        G.CPed_Teleport(ped, pos[0], pos[1], pos[2]);
+    float rad = heading * 3.14159265f / 180.f;
+    FLD(ped, OFF_PED_ROT_CUR, float) = rad;
+    FLD(ped, OFF_PED_ROT_DEST, float) = rad;
+    G.CPlaceable_SetHeading(ped, rad);
+
+    float hosp[3] = {SPAWN_HOSPITAL_X, SPAWN_HOSPITAL_Y, SPAWN_HOSPITAL_Z};
+    float pol[3] = {SPAWN_POLICE_X, SPAWN_POLICE_Y, police ? pos[2] : 15.0f};
+    add_restart(0, hosp, SPAWN_HOSPITAL_H);
+    add_restart(1, pol, SPAWN_POLICE_H);
+
+    void *cam = G.TheCamera;
+    G.CCamera_SetWideScreenOff(cam);
+    G.CCamera_Restore(cam);
+    G.CCamera_SetBehindPlayer(cam);
+    G.CCamera_SetFadeColour(cam, 0, 0, 0);
+    G.CCamera_Fade(cam, 1.0f, 1);
+
+    uint8_t focus = *G.CWorld_PlayerInFocus;
+    G.CPlayerInfo_MakePlayerSafe(G.CWorld_Players + focus * PLAYERINFO_STRIDE, 0);
+    FLD(G.CPad_GetPad(0), OFF_PAD_DISABLE_CTL, uint8_t) = 0;
+    *G.CHud_m_Wants_To_Draw_Hud = 1;
+    G.CPlayerPed_SetWantedLevel(ped, 0);
+    G.CClock_SetGameClock(12, 0);
+    STAGE("game");
+}
+
+static int scripts_frozen(void)
+{
+    return g_freeroam_spawn && g_freeroam_ped && G.FindPlayerPed() == g_freeroam_ped;
+}
+
+static void freeroam_frame(void)
+{
+    if (!g_freeroam_spawn)
+        return;
+    void *ped = G.FindPlayerPed();
+    if (ped && ped != g_freeroam_ped) {
+        g_freeroam_ped = ped;
+        freeroam_takeover(ped);
+    }
+}
+
 static int any_remote_ped(void)
 {
     for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
@@ -405,6 +523,7 @@ static int any_remote_ped(void)
 static void mp_frame(void)
 {
     uint64_t now = now_ms();
+    freeroam_frame();
     /* single player / not configured: do not touch the game at all */
     if (mpn_status() == MPN_OFF && !any_remote_ped()) {
         pthread_mutex_lock(&g_tick_mu);
@@ -551,6 +670,19 @@ static void draw_overlay(void)
         snprintf(line, sizeof line, "GTA3MP %s  |  %s", GTA3MP_VERSION, mpn_status_text());
     draw_text(W * 0.01f, H * 0.005f, line);
 
+    /* the server does not answer: most often the external IP is used from the same Wi-Fi */
+    static int last_status = -1;
+    static uint64_t status_since;
+    if (mpn_status() != last_status) {
+        last_status = mpn_status();
+        status_since = now;
+    }
+    if ((last_status == MPN_CONNECTING || last_status == MPN_LOST) && now - status_since > 8000) {
+        font_begin(0.7f, rgba(255, 140, 140, 255));
+        draw_text(W * 0.01f, H * 0.005f + H / 448.f * g_text_scale * 11.f,
+                  "No answer from the server. Same Wi-Fi as the server PC? Use its LAN IP (192.168.x.x)");
+    }
+
     /* chat: newest at the bottom, fades after 30 s */
     font_begin(1.0f, rgba(255, 255, 255, 255));
     float lh = H / 448.f * g_text_scale * 14.f;
@@ -595,6 +727,14 @@ static void draw_overlay(void)
 /* ------------------------------------------------------------------------ */
 static void (*orig_CGame_Process)(void);
 static void (*orig_CHud_Draw)(void);
+static void (*orig_CTheScripts_Process)(void);
+
+static void hook_CTheScripts_Process(void)
+{
+    if (scripts_frozen())
+        return;                      /* free roam: story scripts stay paused */
+    orig_CTheScripts_Process();
+}
 
 static void hook_CGame_Process(void)
 {
@@ -694,6 +834,19 @@ JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativeStatus(JNIEnv *env, jclass cl
     return (*env)->NewStringUTF(env, s);
 }
 
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetFreeroam(JNIEnv *env, jclass cls, jint spawn)
+{
+    (void)env;
+    (void)cls;
+    if (spawn < 0 || spawn > 2)
+        spawn = 1;
+    if (spawn != g_freeroam_spawn) {
+        mp_log("free roam: %s", spawn ? (spawn == 2 ? "on (police)" : "on (hospital)") : "off (story)");
+        g_freeroam_ped = NULL;       /* re-run the takeover with the new point */
+    }
+    g_freeroam_spawn = spawn;
+}
+
 JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetTextScale(JNIEnv *env, jclass cls, jfloat s)
 {
     (void)env;
@@ -773,6 +926,8 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
         int e = 0;
         e |= got_hook("_ZN5CGame7ProcessEv", (void *)hook_CGame_Process, (void **)&orig_CGame_Process);
         e |= got_hook("_ZN4CHud4DrawEv", (void *)hook_CHud_Draw, (void **)&orig_CHud_Draw);
+        e |= got_hook("_ZN11CTheScripts7ProcessEv", (void *)hook_CTheScripts_Process,
+                      (void **)&orig_CTheScripts_Process);
         g_ok = e == 0;
         if (g_ok) {
             pthread_t th;

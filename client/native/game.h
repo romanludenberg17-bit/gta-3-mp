@@ -106,7 +106,46 @@ typedef struct {
     int    (*OS_ScreenGetWidth)(void);
     int    (*OS_ScreenGetHeight)(void);
     void  **vtbl_CCivilianPed;   /* _ZTV12CCivilianPed (points at offset-to-top) */
+
+    /* ---- free-roam mode (see freeroam_takeover in main.c) ---- */
+    void   (*CTheScripts_Process)(void);
+    void   (*CCutsceneMgr_DeleteCutsceneData)(void);
+    void   (*CPlayerInfo_MakePlayerSafe)(void *info, _Bool safe);
+    void  *(*CPad_GetPad)(int);
+    void   (*CRestart_AddHospitalRestartPoint)(const float *pos, float heading);
+    void   (*CRestart_AddPoliceRestartPoint)(const float *pos, float heading);
+    void   (*CStreaming_LoadScene)(const float *pos);           /* CVector const& */
+    float  (*CWorld_FindGroundZForCoord)(float x, float y);
+    void   (*CCamera_SetWideScreenOff)(void *cam);
+    void   (*CCamera_Restore)(void *cam);
+    void   (*CCamera_SetBehindPlayer)(void *cam);               /* ..._CamOnAString */
+    void   (*CCamera_SetFadeColour)(void *cam, uint8_t r, uint8_t g, uint8_t b);
+    void   (*CCamera_Fade)(void *cam, float seconds, short direction); /* 1 = fade in */
+    void   (*CClock_SetGameClock)(uint8_t h, uint8_t m);
+    void   (*CPlayerPed_SetWantedLevel)(void *ped, int level);
+    void   *TheCamera;
+    uint8_t *CCutsceneMgr_ms_running;
+    uint8_t *CHud_m_Wants_To_Draw_Hud;
+    uint16_t *CRestart_NumberOfHospitalRestarts;
+    uint16_t *CRestart_NumberOfPoliceRestarts;
+    float   *CRestart_HospitalRestartPoints;   /* CVector[8] (12 bytes each) */
+    float   *CRestart_PoliceRestartPoints;
+    uint8_t *CWorld_Players;                   /* CPlayerInfo[4], stride 0x178 */
+    uint8_t *CWorld_PlayerInFocus;
 } game_fns;
+
+#define PLAYERINFO_STRIDE   0x178  /* FindPlayerPed: mov w9,#0x178 */
+#define OFF_PAD_DISABLE_CTL 0xdf   /* CPlayerInfo::MakePlayerSafe: ldrb w8,[x0,#0xdf] on CPad::GetPad(0) */
+#define MAX_RESTARTS        8      /* HospitalRestartPoints..PoliceRestartPoints = 0x80 = 8*(12+4) */
+
+/* Portland restart points, from the game's own main.scm (opcodes 016C/016D) */
+#define SPAWN_HOSPITAL_X  1144.25f
+#define SPAWN_HOSPITAL_Y  -596.875f
+#define SPAWN_HOSPITAL_Z  13.875f
+#define SPAWN_HOSPITAL_H  90.0f
+#define SPAWN_POLICE_X    1143.875f
+#define SPAWN_POLICE_Y    -675.1875f      /* z = -100 in main.scm: find ground */
+#define SPAWN_POLICE_H    90.0f
 
 extern game_fns G;
 
