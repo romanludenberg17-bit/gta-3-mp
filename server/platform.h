@@ -109,6 +109,36 @@ static inline void sock_timeouts(sock_t s, int ms)
 }
 
 /* Wait until the socket is readable or `ms` elapsed. */
+/* the last socket error was "no data right now" */
+static inline int sock_would_block(void)
+{
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAECONNRESET || e == WSAEMSGSIZE;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED;
+#endif
+}
+
+static inline void sleep_ms_(int ms)
+{
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+#endif
+}
+
+#ifdef _WIN32
+#ifndef ENABLE_QUICK_EDIT_MODE
+#define ENABLE_QUICK_EDIT_MODE 0x0040
+#endif
+#ifndef ENABLE_EXTENDED_FLAGS
+#define ENABLE_EXTENDED_FLAGS 0x0080
+#endif
+#endif
+
 static inline int sock_wait(sock_t s, int ms)
 {
 #ifdef _WIN32

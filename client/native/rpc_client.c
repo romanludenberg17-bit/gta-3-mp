@@ -15,7 +15,7 @@
 #define MAX_BLIPS       20      /* the game has 32 blip slots in total */
 #define BLIP_RANGE      450.f
 #define UI_QUEUE        8
-#define UI_LEN          1600
+#define UI_LEN          4200
 
 typedef struct {
     int     used;
@@ -45,6 +45,13 @@ static int      g_dead;              /* local player is dead: DEATH sent */
 static void    *g_spawn_ped;         /* ped we reported RPC_C_SPAWN for */
 
 static int      g_init;
+/* combat RPCs, recorded on the ticking thread, applied on the game thread */
+#define HIT_QUEUE 32
+static struct { int attacker, weapon, piece; float dmg; } g_hits[HIT_QUEUE];
+static int      g_hit_n;
+static struct { int weapon, ammo; } g_give[16];
+static int      g_give_n;
+static int      g_reset_weapons;
 static int      g_skin_want = -1;     /* from the server */
 static int      g_skin_cur;           /* worn now (0 = the game's own Claude) */
 static void    *g_skin_ped;           /* ped g_skin_cur applies to */
@@ -175,6 +182,32 @@ void rpcc_on_rpc(const uint8_t *d, size_t len)
             g_skin_want = id;
         break;
     }
+    case RPC_S_HIT: {
+        int a = rpc_ru8(&r), w = rpc_ru8(&r);
+        float dmg = rpc_rf32(&r);
+        int piece = rpc_ru8(&r);
+        if (!r.err && g_hit_n < HIT_QUEUE && dmg > 0 && dmg < 1000.f) {
+            g_hits[g_hit_n].attacker = a;
+            g_hits[g_hit_n].weapon = w;
+            g_hits[g_hit_n].piece = piece;
+            g_hits[g_hit_n].dmg = dmg;
+            g_hit_n++;
+        }
+        break;
+    }
+    case RPC_S_WEAPON: {
+        int w = rpc_ru8(&r), a = rpc_ru16(&r);
+        if (!r.err && g_give_n < 16) {
+            g_give[g_give_n].weapon = w;
+            g_give[g_give_n].ammo = a;
+            g_give_n++;
+        }
+        break;
+    }
+    case RPC_S_RESET_WEAPONS:
+        g_reset_weapons = 1;
+        g_give_n = 0;
+        break;
     case RPC_S_WANTED:
         g_wanted = rpc_ru8(&r);
         g_wanted_pending = !r.err;
@@ -237,6 +270,7 @@ void rpcc_on_session(int started)
     g_spawn_ped = NULL;
     g_skin_want = -1;
     g_ui_n = 0;
+    g_hit_n = g_give_n = g_reset_weapons = 0;
     g_prompt = -1;
     for (int i = 0; i < MAX_MARKERS; i++)
         g_m[i].sent = 0;
@@ -338,13 +372,14 @@ static void check_markers(const float *me)
         }
         float r = m->radius > 0.5f ? m->radius : 1.5f;
         int in = d2 < r * r && (!m->ground_known || fabsf(m->z - me[2]) < 3.0f);
-        if (in && i < 400 && (best < 0 || d2 < best_d2)) {
+        int autom = i >= 400 || (m->flags & MARKER_FLAG_AUTO);
+        if (in && !autom && (best < 0 || d2 < best_d2)) {
             best = i;
             best_d2 = d2;
         }
         if (in != m->inside) {
             m->inside = in;
-            if (in && i >= 400) {
+            if (in && autom) {
                 /* personal markers (job, GPS, house interior) trigger by walking in */
                 send_marker(RPC_C_MARKER_IN, i);
                 m->sent = 1;
@@ -464,7 +499,10 @@ void rpcc_frame(void *ped, uint64_t now)
     int dead = ps == PED_STATE_DIE || ps == PED_STATE_DEAD;
     if (dead && !g_dead) {
         g_dead = 1;
-        send_simple(RPC_C_DEATH);
+        rpc_w w;
+        rpc_begin(&w, RPC_C_DEATH);
+        mp_death_info(ped, &w);              /* killer, weapon, carried weapons */
+        mpn_send_rpc(w.buf, w.n);
         if (g_spawn_set)
             G.CRestart_OverrideNextRestart(g_spawn, g_spawn[3]);
     } else if (!dead && (g_dead || g_spawn_ped != ped)) {
@@ -472,8 +510,22 @@ void rpcc_frame(void *ped, uint64_t now)
         g_spawn_ped = ped;
         send_simple(RPC_C_SPAWN);
     }
-    if (dead)
+    if (dead) {
+        g_hit_n = 0;                         /* hits on a dead body do nothing */
         return;
+    }
+    for (int i = 0; i < g_hit_n; i++)
+        mp_apply_hit(ped, g_hits[i].attacker, g_hits[i].weapon, g_hits[i].dmg, g_hits[i].piece);
+    g_hit_n = 0;
+    if (g_reset_weapons) {
+        g_reset_weapons = 0;
+        G.CPed_ClearWeapons(ped);
+    }
+    for (int i = 0; i < g_give_n; i++) {
+        int8_t cur = FLD(ped, OFF_PED_CURWEAPON, int8_t);
+        game_give_weapon(ped, g_give[i].weapon, (unsigned)g_give[i].ammo, cur <= 0);
+    }
+    g_give_n = 0;
 
     if (g_skin_ped != ped) {                 /* new player ped: re-apply whatever we want */
         g_skin_ped = ped;

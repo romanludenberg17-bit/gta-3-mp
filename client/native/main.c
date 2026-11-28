@@ -177,6 +177,26 @@ static int game_resolve(void)
     RESOLVE(CDirectory_FindItem, "_ZN10CDirectory8FindItemEPKcRjS2_");
     RESOLVE(CStreaming_ms_pExtraObjectsDir, "_ZN10CStreaming19ms_pExtraObjectsDirE");
     RESOLVE(vtbl_CCivilianPed, "_ZTV12CCivilianPed");
+    RESOLVE(CVehicle_new, "_ZN8CVehiclenwEm");
+    RESOLVE(CAutomobile_ctor, "_ZN11CAutomobileC1Eih");
+    RESOLVE(CBoat_ctor, "_ZN5CBoatC1Eih");
+    RESOLVE(CAutomobile_BlowUpCar, "_ZN11CAutomobile9BlowUpCarEP7CEntity");
+    RESOLVE(CBoat_BlowUpCar, "_ZN5CBoat9BlowUpCarEP7CEntity");
+    RESOLVE(CPed_WarpPedIntoCar, "_ZN4CPed14WarpPedIntoCarEP8CVehicle");
+    RESOLVE(CEntity_PruneReferences, "_ZN7CEntity15PruneReferencesEv");
+    RESOLVE(CPed_GiveWeapon, "_ZN4CPed10GiveWeaponE11eWeaponTypej");
+    RESOLVE(CPed_SetCurrentWeapon, "_ZN4CPed16SetCurrentWeaponEi");
+    RESOLVE(CPed_ClearWeapons, "_ZN4CPed12ClearWeaponsEv");
+    RESOLVE(CWeaponInfo_GetWeaponInfo, "_ZN11CWeaponInfo13GetWeaponInfoE11eWeaponType");
+    RESOLVE(CWeapon_Fire, "_ZN7CWeapon4FireEP7CEntityP7CVector");
+    RESOLVE(CPed_InflictDamage, "_ZN4CPed13InflictDamageEPv11eWeaponTypef14ePedPieceTypesh");
+    RESOLVE(CTheCarGenerators_CreateCarGenerator, "_ZN17CTheCarGenerators18CreateCarGeneratorEffffisshhhtt");
+    RESOLVE(CTheCarGenerators_CarGeneratorArray, "_ZN17CTheCarGenerators17CarGeneratorArrayE");
+    RESOLVE(CTheCarGenerators_NumOfCarGenerators, "_ZN17CTheCarGenerators18NumOfCarGeneratorsE");
+    RESOLVE(CCarGenerator_SwitchOn, "_ZN13CCarGenerator8SwitchOnEv");
+    RESOLVE(vtbl_CAutomobile, "_ZTV11CAutomobile");
+    RESOLVE(vtbl_CBoat, "_ZTV5CBoat");
+    RESOLVE(CPools_ms_pVehiclePool, "_ZN6CPools15ms_pVehiclePoolE");
     RESOLVE(CMenuManager_DoSettingsBeforeStartingAGame, "_ZN12CMenuManager29DoSettingsBeforeStartingAGameEv");
     RESOLVE(FrontEndMenuManager, "FrontEndMenuManager");
     RESOLVE(CCamera_m_bUseMouse3rdPerson, "_ZN7CCamera20m_bUseMouse3rdPersonE");
@@ -282,6 +302,14 @@ typedef struct {
     uint16_t model;          /* skin id the ped was created with */
     int      slot;           /* special slot it holds, or -1 */
     uint64_t retry_at;
+    /* 0.5.0 */
+    void    *veh;            /* the player's car, driven by the network state */
+    int      veh_model;
+    int      veh_type;       /* MP_VEH_* */
+    int      wrecked;        /* BlowUpCar done for the current car */
+    int      weapon;         /* weapon the puppet holds */
+    int      dead_shown;     /* death animation played for MP_FLAG_DEAD */
+    uint64_t veh_retry_at;
 } remote_ped;
 
 static remote_ped g_rp[GTA3MP_MAX_PLAYERS];
@@ -381,10 +409,14 @@ static void skin_release(int slot)
         g_slot[slot].refs--;
 }
 
+static void unseat(void *ped);
+
 static void despawn(int id)
 {
     remote_ped *r = &g_rp[id];
     if (r->ped && ped_alive(r->ped)) {
+        if (FLD(r->ped, OFF_PED_INVEHICLE, uint8_t) || FLD(r->ped, OFF_PED_VEHICLE, void *))
+            unseat(r->ped);
         G.CPopulation_RemovePed(r->ped);
         mp_log("despawned remote %d", id);
     }
@@ -392,6 +424,8 @@ static void despawn(int id)
         skin_release(r->slot);
     r->ped = NULL;
     r->slot = -1;
+    r->weapon = 0;
+    r->dead_shown = 0;
 }
 
 static void spawn(int id, const mpn_remote_t *m, uint64_t now)
@@ -422,10 +456,14 @@ static void spawn(int id, const mpn_remote_t *m, uint64_t now)
            m->st.pos[0], m->st.pos[1], m->st.pos[2]);
 }
 
+static void remote_weapon(remote_ped *r, const mp_state *s, uint64_t now);
+
 static void apply_state(remote_ped *r, const mpn_remote_t *m, uint64_t now)
 {
     void *p = r->ped;
     const mp_state *s = &m->st;
+    if (FLD(p, OFF_PED_INVEHICLE, uint8_t))
+        return;                          /* seated: the car carries it */
     float dt = (float)(now - m->t_st);
     if (dt > 300.f)
         dt = 300.f;
@@ -459,6 +497,30 @@ static void apply_state(remote_ped *r, const mpn_remote_t *m, uint64_t now)
     float hp = (float)s->health;
     FLD(p, OFF_PED_HEALTH, float) = hp < 1.f ? 1.f : hp;
     FLD(p, OFF_PED_ARMOUR, float) = (float)s->armour;
+    remote_weapon(r, s, now);
+}
+
+static int remote_of_vehicle(void *v);
+
+static int veh_kind(void *v)
+{
+    void *vp = *(void **)v;
+    if (G.vtbl_CAutomobile && vp == (void *)(G.vtbl_CAutomobile + 2))
+        return MP_VEH_CAR;
+    if (G.vtbl_CBoat && vp == (void *)(G.vtbl_CBoat + 2))
+        return MP_VEH_BOAT;
+    return MP_VEH_OTHER;
+}
+
+static uint8_t clamp_u8(float v) { return (uint8_t)(v <= 0 ? 0 : v >= 255 ? 255 : v); }
+
+static void *active_cam(void)
+{
+    uint8_t *cam = (uint8_t *)G.TheCamera;
+    if (!cam)
+        return NULL;
+    uint8_t act = cam[OFF_CAMERA_ACTIVE];
+    return cam + OFF_CAMERA_CAMS + (act > 1 ? 0 : act) * CCAM_STRIDE;
 }
 
 static int build_local_state(mp_state *st)
@@ -467,27 +529,531 @@ static int build_local_state(mp_state *st)
     if (!ped)
         return 0;
     memset(st, 0, sizeof *st);
+    st->veh_owner = 0xFF;
     void *src = ped;
-    if (FLD(ped, OFF_PED_INVEHICLE, uint8_t) && FLD(ped, OFF_PED_VEHICLE, void *)) {
-        src = FLD(ped, OFF_PED_VEHICLE, void *);
+    void *v = FLD(ped, OFF_PED_INVEHICLE, uint8_t) ? FLD(ped, OFF_PED_VEHICLE, void *) : NULL;
+    if (v) {
+        src = v;
         st->flags |= MP_FLAG_IN_VEHICLE;
+        st->veh_model = (uint16_t)FLD(v, OFF_ENT_MODEL, int16_t);
+        st->veh_type = (uint8_t)veh_kind(v);
+        memcpy(st->veh_right, (uint8_t *)v + OFF_MAT_RIGHT, 12);
+        memcpy(st->veh_fwd, (uint8_t *)v + OFF_MAT_FORWARD, 12);
+        memcpy(st->veh_turn, (uint8_t *)v + OFF_PHYS_TURNSPEED, 12);
+        st->veh_health = FLD(v, OFF_VEH_HEALTH, float);
+        st->veh_col[0] = FLD(v, OFF_VEH_COLOUR, uint8_t);
+        st->veh_col[1] = FLD(v, OFF_VEH_COLOUR + 1, uint8_t);
+        if (ent_status(v) == STATUS_WRECKED)
+            st->flags |= MP_FLAG_WRECKED;
+        if (FLD(v, OFF_VEH_DRIVER, void *) != ped) {
+            st->flags |= MP_FLAG_PASSENGER;
+            int o = remote_of_vehicle(v);
+            st->veh_owner = (uint8_t)(o >= 0 ? o : 0xFF);
+        }
     }
     ent_get_pos(src, st->pos);
     memcpy(st->vel, (uint8_t *)src + OFF_PHYS_MOVESPEED, 12);
     st->heading = FLD(ped, OFF_PED_ROT_CUR, float);
     int ms = FLD(ped, OFF_PED_MOVESTATE, int);
     st->move_state = (uint8_t)(ms < 0 || ms > 7 ? 0 : ms);
-    float hp = FLD(ped, OFF_PED_HEALTH, float), ar = FLD(ped, OFF_PED_ARMOUR, float);
-    st->health = (uint8_t)(hp <= 0 ? 0 : hp >= 255 ? 255 : hp);
-    st->armour = (uint8_t)(ar <= 0 ? 0 : ar >= 255 ? 255 : ar);
+    st->health = clamp_u8(FLD(ped, OFF_PED_HEALTH, float));
+    st->armour = clamp_u8(FLD(ped, OFF_PED_ARMOUR, float));
     int8_t slot = FLD(ped, OFF_PED_CURWEAPON, int8_t);
-    if (slot >= 0 && slot < 13)
-        st->weapon = (uint8_t)FLD(ped, OFF_PED_WEAPONS + slot * WEAPON_STRIDE, int);
+    if (slot >= 0 && slot < 13) {
+        uint8_t *w = (uint8_t *)ped + OFF_PED_WEAPONS + slot * WEAPON_STRIDE;
+        st->weapon = (uint8_t)FLD(w, 0, int);
+        int ammo = FLD(w, WEAPON_OFF_AMMO, int);
+        st->ammo = (uint16_t)(ammo < 0 ? 0 : ammo > 65535 ? 65535 : ammo);
+        if (FLD(w, WEAPON_OFF_STATE, int) == 1 && !v)
+            st->flags |= MP_FLAG_FIRING;
+    }
+    uint8_t *wanted = FLD(ped, OFF_PLAYER_WANTED, uint8_t *);
+    if (wanted) {
+        int lvl = FLD(wanted, OFF_WANTED_LEVEL, int);
+        st->wanted = (uint8_t)(lvl < 0 ? 0 : lvl > 6 ? 6 : lvl);
+    }
+    uint8_t *cam = active_cam();
+    if (cam) {
+        const float *f = (const float *)(cam + OFF_CCAM_FRONT);
+        for (int k = 0; k < 3; k++) {
+            float c = f[k] * 127.f;
+            st->aim[k] = (int8_t)(c > 127 ? 127 : c < -127 ? -127 : c);
+        }
+    }
     st->model = (uint16_t)rpcc_local_skin();
     int ps = FLD(ped, OFF_PED_STATE, int);
     if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD)
         st->flags |= MP_FLAG_DEAD;
     return 1;
+}
+
+/* ---------------------------------------------------------------------- */
+/* vehicles: every remote driver gets a local copy of the car, posed from   */
+/* the network state every frame; doors locked, created as mission cars     */
+/* ---------------------------------------------------------------------- */
+static void *g_orphan[8];          /* puppet cars kept because the local player sits in one */
+static uint8_t (*orig_CPed_InflictDamage)(void *, void *, int, float, int, uint8_t);
+static volatile int g_remote_fire = 1;
+static volatile int g_veh_sync = 1;        /* off after a crash in vehicle code (Java pref) */
+
+static int veh_alive(void *v)
+{
+    if (!v || !G.CPools_ms_pVehiclePool)
+        return 0;
+    uint8_t *pool = *(uint8_t **)G.CPools_ms_pVehiclePool;
+    if (!pool)
+        return 0;
+    uint8_t *entries = *(uint8_t **)(pool + 0x0);
+    int8_t *flags = *(int8_t **)(pool + 0x8);
+    int size = *(int *)(pool + 0x10);
+    ptrdiff_t off = (uint8_t *)v - entries;
+    if (off < 0 || off % VEH_POOL_STRIDE != 0 || off / VEH_POOL_STRIDE >= size)
+        return 0;
+    return flags[off / VEH_POOL_STRIDE] >= 0;
+}
+
+static int puppet_veh(void *v)
+{
+    return veh_alive(v) && veh_kind(v) != MP_VEH_OTHER &&
+           FLD(v, OFF_VEH_CREATEDBY, uint8_t) == CREATED_BY_MISSION_VEH;
+}
+
+static int remote_of_vehicle(void *v)
+{
+    if (!v)
+        return -1;
+    for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
+        if (g_rp[i].veh == v)
+            return i;
+    return -1;
+}
+
+static int remote_of_ped(void *p)
+{
+    if (!p)
+        return -1;
+    for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
+        if (g_rp[i].ped == p)
+            return i;
+    return -1;
+}
+
+/* take a ped out of its vehicle without any animation (it is deleted next) */
+static void unseat(void *ped)
+{
+    void *v = FLD(ped, OFF_PED_VEHICLE, void *);
+    if (v && veh_alive(v)) {
+        if (FLD(v, OFF_VEH_DRIVER, void *) == ped)
+            FLD(v, OFF_VEH_DRIVER, void *) = NULL;
+        for (int k = 0; k < VEH_MAX_PASSENGERS; k++)
+            if (FLD(v, OFF_VEH_PASSENGERS + k * 8, void *) == ped)
+                FLD(v, OFF_VEH_PASSENGERS + k * 8, void *) = NULL;
+    }
+    FLD(ped, OFF_PED_VEHICLE, void *) = NULL;
+    FLD(ped, OFF_PED_VEHICLE2, void *) = NULL;
+    FLD(ped, OFF_PED_INVEHICLE, uint8_t) = 0;
+    /* the vehicle registered references to the ped's fields and vice versa */
+    if (v && veh_alive(v))
+        G.CEntity_PruneReferences(v);
+    G.CEntity_PruneReferences(ped);
+}
+
+/* warp `ped` into `v` as driver or passenger, keeping the car's status
+ * (WarpPedIntoCar makes it PLAYER or PHYSICS by the ped type) */
+static void warp_into(void *ped, void *v, int driver, int status)
+{
+    STAGE("warp");
+    FLD(ped, OFF_PED_OBJECTIVE, int) = driver ? OBJ_ENTER_AS_DRIVER : OBJ_ENTER_AS_PASSENGER;
+    G.CPed_WarpPedIntoCar(ped, v);
+    ent_set_status(v, status);
+    STAGE("game");
+}
+
+static void veh_set_pose(void *v, const mp_state *s, const float pos[3])
+{
+    float *r = (float *)((uint8_t *)v + OFF_MAT_RIGHT);
+    float *f = (float *)((uint8_t *)v + OFF_MAT_FORWARD);
+    float *u = (float *)((uint8_t *)v + OFF_MAT_UP);
+    memcpy(r, s->veh_right, 12);
+    memcpy(f, s->veh_fwd, 12);
+    u[0] = r[1] * f[2] - r[2] * f[1];
+    u[1] = r[2] * f[0] - r[0] * f[2];
+    u[2] = r[0] * f[1] - r[1] * f[0];
+    ent_set_pos(v, pos);
+}
+
+static void veh_destroy(void *v)
+{
+    if (!puppet_veh(v))
+        return;
+    for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++) {
+        void *p = g_rp[i].ped;
+        if (p && ped_alive(p) && FLD(p, OFF_PED_VEHICLE, void *) == v)
+            despawn(i);
+    }
+    void *me = G.FindPlayerPed();
+    if (me && FLD(me, OFF_PED_INVEHICLE, uint8_t) && FLD(me, OFF_PED_VEHICLE, void *) == v) {
+        for (int k = 0; k < 8; k++)          /* the local player rides in it: keep it */
+            if (!g_orphan[k]) {
+                g_orphan[k] = v;
+                return;
+            }
+    }
+    /* remove passengers that are not ours (nobody else should be inside) */
+    if (FLD(v, OFF_VEH_DRIVER, void *))
+        FLD(v, OFF_VEH_DRIVER, void *) = NULL;
+    STAGE("veh_destroy");
+    G.CWorld_Remove(v);
+    void **vt = *(void ***)v;
+    ((void (*)(void *))vt[1])(v);           /* deleting destructor -> pool */
+    STAGE("game");
+}
+
+static void *veh_create(const mp_state *s)
+{
+    int model = s->veh_model;
+    if (model < 90 || model > 160 || !game_load_model(model))
+        return NULL;
+    STAGE("veh_create");
+    void *v = G.CVehicle_new(VEH_POOL_STRIDE);
+    if (!v) {
+        STAGE("game");
+        return NULL;
+    }
+    if (s->veh_type == MP_VEH_BOAT)
+        G.CBoat_ctor(v, model, CREATED_BY_MISSION_VEH);
+    else
+        G.CAutomobile_ctor(v, model, CREATED_BY_MISSION_VEH);
+    veh_set_pose(v, s, s->pos);
+    FLD(v, OFF_VEH_COLOUR, uint8_t) = s->veh_col[0];
+    FLD(v, OFF_VEH_COLOUR + 1, uint8_t) = s->veh_col[1];
+    FLD(v, OFF_VEH_DOORLOCK, int) = CARLOCK_LOCKED;      /* nobody hijacks a player's car */
+    ent_set_status(v, STATUS_ABANDONED);
+    G.CEntity_UpdateRwFrame(v);
+    G.CWorld_Add(v);
+    STAGE("game");
+    return v;
+}
+
+static void veh_apply(remote_ped *r, const mpn_remote_t *m, uint64_t now)
+{
+    void *v = r->veh;
+    const mp_state *s = &m->st;
+    float dt = (float)(now - m->t_st);
+    if (dt > 300.f)
+        dt = 300.f;
+    float steps = dt / 20.f;
+    float tgt[3], cur[3];
+    for (int k = 0; k < 3; k++)
+        tgt[k] = s->pos[k] + s->vel[k] * steps;
+    ent_get_pos(v, cur);
+    float dx = tgt[0] - cur[0], dy = tgt[1] - cur[1], dz = tgt[2] - cur[2];
+    if (dx * dx + dy * dy + dz * dz < 10.f * 10.f) {
+        cur[0] += dx * 0.5f;
+        cur[1] += dy * 0.5f;
+        cur[2] += dz * 0.5f;
+    } else {
+        memcpy(cur, tgt, sizeof cur);
+    }
+    veh_set_pose(v, s, cur);
+    memcpy((uint8_t *)v + OFF_PHYS_MOVESPEED, s->vel, 12);
+    memcpy((uint8_t *)v + OFF_PHYS_TURNSPEED, s->veh_turn, 12);
+    if (s->flags & MP_FLAG_WRECKED) {
+        if (!r->wrecked) {
+            r->wrecked = 1;
+            STAGE("veh_blowup");
+            if (r->veh_type == MP_VEH_BOAT)
+                G.CBoat_BlowUpCar(v, NULL);
+            else
+                G.CAutomobile_BlowUpCar(v, NULL);
+            STAGE("game");
+        }
+    } else {
+        /* never let a copy burn out on its own: the owner decides when it explodes */
+        float h = s->veh_health;
+        FLD(v, OFF_VEH_HEALTH, float) = h < 300.f ? 300.f : h;
+    }
+    G.CPhysical_RemoveAndAdd(v);
+    G.CEntity_UpdateRwFrame(v);
+}
+
+/* the remote player's car and seat; called after the ped exists */
+static void remote_vehicle(int id, remote_ped *r, const mpn_remote_t *m, uint64_t now)
+{
+    const mp_state *s = &m->st;
+    int in = (s->flags & MP_FLAG_IN_VEHICLE) && !(s->flags & MP_FLAG_DEAD);
+    int driver = in && !(s->flags & MP_FLAG_PASSENGER) && s->veh_type != MP_VEH_OTHER;
+    if (r->veh && !puppet_veh(r->veh)) {
+        r->veh = NULL;                       /* deleted by the game (new game, load) */
+    }
+    if (driver) {
+        if (r->veh && (r->veh_model != s->veh_model || r->veh_type != s->veh_type)) {
+            veh_destroy(r->veh);             /* got into another car */
+            r->veh = NULL;
+        }
+        if (!r->veh && now >= r->veh_retry_at) {
+            r->veh = veh_create(s);
+            r->veh_model = s->veh_model;
+            r->veh_type = s->veh_type;
+            r->wrecked = 0;
+            if (!r->veh)
+                r->veh_retry_at = now + 3000;
+            else
+                mp_log("remote %d: car %d created", id, s->veh_model);
+        }
+        if (r->veh) {
+            veh_apply(r, m, now);
+            void *p = r->ped;
+            if (p && FLD(p, OFF_PED_VEHICLE, void *) != r->veh) {
+                if (FLD(p, OFF_PED_INVEHICLE, uint8_t)) {
+                    despawn(id);             /* sits elsewhere: respawn and seat again */
+                    return;
+                }
+                warp_into(p, r->veh, 1, STATUS_PHYSICS);
+            }
+        }
+        return;
+    }
+    /* not driving: the car stays parked where it was left */
+    if (r->veh && FLD(r->veh, OFF_VEH_DRIVER, void *) == r->ped && r->ped) {
+        despawn(id);                         /* got out: a fresh ped on foot */
+        ent_set_status(r->veh, STATUS_ABANDONED);
+        return;
+    }
+    if (in && (s->flags & MP_FLAG_PASSENGER) && r->ped && !FLD(r->ped, OFF_PED_INVEHICLE, uint8_t)) {
+        void *target = NULL;
+        int st = STATUS_PHYSICS;
+        if (s->veh_owner == mpn_my_id) {
+            void *me = G.FindPlayerPed();
+            if (me && FLD(me, OFF_PED_INVEHICLE, uint8_t)) {
+                target = FLD(me, OFF_PED_VEHICLE, void *);
+                st = ent_status(target);
+            }
+        } else if (s->veh_owner < GTA3MP_MAX_PLAYERS && g_rp[s->veh_owner].veh) {
+            target = g_rp[s->veh_owner].veh;
+            st = ent_status(target);
+        }
+        if (target && veh_alive(target))
+            warp_into(r->ped, target, 0, st);
+    } else if (!in && r->ped && FLD(r->ped, OFF_PED_INVEHICLE, uint8_t)) {
+        despawn(id);                         /* left the passenger seat */
+    }
+}
+
+static void orphans_frame(void)
+{
+    void *me = G.FindPlayerPed();
+    for (int k = 0; k < 8; k++) {
+        void *v = g_orphan[k];
+        if (!v)
+            continue;
+        if (!puppet_veh(v)) {
+            g_orphan[k] = NULL;
+            continue;
+        }
+        if (!(me && FLD(me, OFF_PED_INVEHICLE, uint8_t) && FLD(me, OFF_PED_VEHICLE, void *) == v)) {
+            g_orphan[k] = NULL;
+            veh_destroy(v);
+        }
+    }
+}
+
+/* ---- passenger seat in a friend's car ---------------------------------- */
+static volatile int g_passenger_prompt = -1;
+static volatile int g_enter_req;
+
+static int free_passenger_seat(void *v)
+{
+    for (int k = 0; k < VEH_MAX_PASSENGERS; k++)
+        if (!FLD(v, OFF_VEH_PASSENGERS + k * 8, void *))
+            return 1;
+    return 0;
+}
+
+static void passenger_frame(void)
+{
+    void *me = G.FindPlayerPed();
+    int best = -1;
+    float best_d2 = 4.5f * 4.5f;
+    if (me && !FLD(me, OFF_PED_INVEHICLE, uint8_t)) {
+        float p[3];
+        ent_get_pos(me, p);
+        for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++) {
+            void *v = g_rp[i].veh;
+            if (!v || !puppet_veh(v) || FLD(v, OFF_VEH_DRIVER, void *) == NULL ||
+                ent_status(v) == STATUS_WRECKED || !free_passenger_seat(v))
+                continue;
+            float q[3];
+            ent_get_pos(v, q);
+            float d2 = (p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) +
+                       (p[2] - q[2]) * (p[2] - q[2]);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = i;
+            }
+        }
+    }
+    g_passenger_prompt = best;
+    if (g_enter_req) {
+        g_enter_req = 0;
+        if (best >= 0) {
+            mp_log("entering the car of %d as passenger", best);
+            warp_into(me, g_rp[best].veh, 0, STATUS_PHYSICS);
+        }
+    }
+}
+
+/* ---- weapons and shots of remote players --------------------------------- */
+static void remote_weapon(remote_ped *r, const mp_state *s, uint64_t now)
+{
+    (void)now;
+    void *p = r->ped;
+    int w = s->weapon;
+    if (w != r->weapon) {
+        r->weapon = w;
+        STAGE("remote_weapon");
+        if (w > 0 && w <= 12)
+            game_give_weapon(p, w, 30000, 1);
+        else
+            G.CPed_SetCurrentWeapon(p, 0);
+        STAGE("game");
+    }
+    /* guns only: the shots are drawn (sound, flash, tracers); the damage they do
+     * to the local player is blocked, the shooter's game reports real hits */
+    if (g_remote_fire && (s->flags & MP_FLAG_FIRING) && w >= 2 && w <= 8) {
+        uint8_t *wp = (uint8_t *)p + OFF_PED_WEAPONS + w * WEAPON_STRIDE;
+        if (FLD(wp, 0, int) != w)
+            return;
+        FLD(wp, WEAPON_OFF_AMMO, int) = 30000;
+        float pos[3];
+        ent_get_pos(p, pos);
+        float t[3];
+        for (int k = 0; k < 3; k++)
+            t[k] = pos[k] + s->aim[k] / 127.f * 60.f;
+        t[2] += 0.5f;
+        STAGE("remote_fire");
+        G.CWeapon_Fire(wp, p, t);
+        STAGE("game");
+    }
+}
+
+/* ---- damage --------------------------------------------------------------
+ * The attacker's game decides what hit: hits on remote players are sent to
+ * the server (RPC_C_HIT) and applied by the victim's game. Remote copies never
+ * take local damage. */
+static int g_last_attacker = -1, g_last_attacker_weapon = -1;
+static uint64_t g_last_attacker_t;
+
+static void send_hit(int victim, int weapon, float dmg, int piece)
+{
+    rpc_w w;
+    rpc_begin(&w, RPC_C_HIT);
+    rpc_u8(&w, (uint8_t)victim);
+    rpc_u8(&w, (uint8_t)weapon);
+    rpc_f32(&w, dmg);
+    rpc_u8(&w, (uint8_t)piece);
+    mpn_send_rpc(w.buf, w.n);
+}
+
+static uint8_t hook_CPed_InflictDamage(void *ped, void *by, int weapon, float dmg, int piece, uint8_t dir)
+{
+    int rid = remote_of_ped(ped);
+    if (rid >= 0) {
+        void *me = G.FindPlayerPed();
+        void *myveh = me && FLD(me, OFF_PED_INVEHICLE, uint8_t) ? FLD(me, OFF_PED_VEHICLE, void *) : NULL;
+        int mine = me && (by == me || (myveh && by == myveh));
+        /* car hits are done by the victim's own physics (our car is there too) */
+        if (mine && weapon != WEAPON_RAMMEDBYCAR && weapon != WEAPON_RUNOVERBYCAR && dmg > 0 &&
+            mpn_status() == MPN_CONNECTED && !(mpn_remote[rid].st.flags & MP_FLAG_DEAD))
+            send_hit(rid, weapon, dmg, piece);
+        return 0;
+    }
+    void *me = G.FindPlayerPed();
+    if (ped && ped == me && by) {
+        int att = remote_of_ped(by);
+        if (att >= 0)
+            return 0;                        /* drawn shots: the real hit comes as RPC_S_HIT */
+        att = remote_of_vehicle(by);
+        if (att >= 0) {                      /* run over by a player's car */
+            g_last_attacker = att;
+            g_last_attacker_weapon = weapon;
+            g_last_attacker_t = now_ms();
+        }
+    }
+    return orig_CPed_InflictDamage(ped, by, weapon, dmg, piece, dir);
+}
+
+/* RPC_S_HIT on the game thread (rpc_client.c) */
+void mp_apply_hit(void *ped, int attacker, int weapon, float dmg, int piece)
+{
+    void *by = NULL;
+    if (attacker >= 0 && attacker < GTA3MP_MAX_PLAYERS) {
+        by = g_rp[attacker].ped ? g_rp[attacker].ped : g_rp[attacker].veh;
+        g_last_attacker = attacker;
+        g_last_attacker_weapon = weapon;
+        g_last_attacker_t = now_ms();
+    }
+    if (orig_CPed_InflictDamage)
+        orig_CPed_InflictDamage(ped, by, weapon, dmg, piece, 0);
+}
+
+/* RPC_C_DEATH payload: killer, weapon and what we carried */
+void mp_death_info(void *ped, rpc_w *w)
+{
+    int killer = 0xFF, weapon = 0xFF;
+    if (g_last_attacker >= 0 && now_ms() - g_last_attacker_t < 15000) {
+        killer = g_last_attacker;
+        weapon = g_last_attacker_weapon;
+    }
+    g_last_attacker = -1;
+    rpc_u8(w, (uint8_t)killer);
+    rpc_u8(w, (uint8_t)weapon);
+    uint8_t n = 0;
+    size_t at = w->n;
+    rpc_u8(w, 0);
+    for (int t = 1; t <= 11; t++) {
+        uint8_t *wp = (uint8_t *)ped + OFF_PED_WEAPONS + t * WEAPON_STRIDE;
+        int ammo = FLD(wp, WEAPON_OFF_AMMO, int);
+        if (FLD(wp, 0, int) == t && (ammo > 0 || t == 1)) {
+            rpc_u8(w, (uint8_t)t);
+            rpc_u16(w, (uint16_t)(t == 1 ? 1 : ammo > 65535 ? 65535 : ammo));
+            n++;
+        }
+    }
+    if (!w->err)
+        w->buf[at] = n;
+}
+
+/* ---- parked cars (from a CLEO "car parks" mod: 00A5 CREATE_CAR + 0175 heading)
+ * registered as the game's own car generators: cars appear and respawn */
+static const struct { int model; float x, y, z, h; } PARKED[] = {
+    {111, 841.25f, -326.31f, 8.19f, 180.0f}, {109, 860.69f, -268.12f, 4.94f, 90.0f},
+    {105, 1239.69f, -127.69f, 15.00f, 35.0f}, {101, 1221.50f, -134.56f, 15.00f, 335.0f},
+    {94, 916.31f, -412.69f, 14.94f, 0.0f}, {111, 904.88f, -370.88f, 13.81f, 0.0f},
+    {112, 1061.12f, -399.81f, 14.94f, 180.0f}, {102, 1072.50f, -412.56f, 15.31f, 90.0f},
+    {109, 1040.56f, -645.25f, 14.94f, 180.0f}, {108, 1040.62f, -699.69f, 14.94f, 0.0f},
+};
+
+static void add_parked_cars(void)
+{
+    if (!G.CTheCarGenerators_CreateCarGenerator || !G.CTheCarGenerators_NumOfCarGenerators)
+        return;
+    for (size_t i = 0; i < sizeof PARKED / sizeof PARKED[0]; i++) {
+        int n = *G.CTheCarGenerators_NumOfCarGenerators, dup = 0;
+        if (n >= 150)
+            break;
+        for (int k = 0; k < n && !dup; k++) {       /* already there (loaded save) */
+            const float *g = (const float *)(G.CTheCarGenerators_CarGeneratorArray + k * 0x48 + 4);
+            dup = fabsf(g[0] - PARKED[i].x) < 1.f && fabsf(g[1] - PARKED[i].y) < 1.f;
+        }
+        if (dup)
+            continue;
+        int idx = G.CTheCarGenerators_CreateCarGenerator(PARKED[i].x, PARKED[i].y, PARKED[i].z,
+                                                         PARKED[i].h, PARKED[i].model, -1, -1, 1, 0, 0,
+                                                         0, 10000);
+        if (idx >= 0)
+            G.CCarGenerator_SwitchOn(G.CTheCarGenerators_CarGeneratorArray + idx * 0x48);
+    }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -565,6 +1131,7 @@ static void freeroam_takeover(void *ped)
     *G.CHud_m_Wants_To_Draw_Hud = 1;
     G.CPlayerPed_SetWantedLevel(ped, 0);
     G.CClock_SetGameClock(12, 0);
+    add_parked_cars();
     STAGE("game");
 }
 
@@ -619,6 +1186,10 @@ static void mp_frame(void)
     if (connected) {
         STAGE("mp_frame:rpc");
         rpcc_frame(G.FindPlayerPed(), now);
+        STAGE("mp_frame:veh");
+        if (g_veh_sync)
+            passenger_frame();
+        orphans_frame();
     }
     for (int id = 0; id < GTA3MP_MAX_PLAYERS; id++) {
         remote_ped *r = &g_rp[id];
@@ -629,6 +1200,10 @@ static void mp_frame(void)
         }
         int want = connected && have_local && id != mpn_my_id && m->used && m->has_state &&
                    now - m->t_st < 5000;
+        if (!want && r->veh) {
+            veh_destroy(r->veh);
+            r->veh = NULL;
+        }
         if (r->ped && (!want || m->st.model != r->model)) {
             despawn(id);
             continue;
@@ -640,14 +1215,35 @@ static void mp_frame(void)
         }
         if (r->ped) {
             int ps = FLD(r->ped, OFF_PED_STATE, int);
+            int rdead = m->st.flags & MP_FLAG_DEAD;
             if (ps == PED_STATE_DIE || ps == PED_STATE_DEAD) {
-                /* killed locally: respawn from the network state */
+                if (rdead)
+                    continue;                /* the body lies until the player respawns */
                 despawn(id);
-                r->retry_at = now + 1000;
+                r->retry_at = now + 500;
                 continue;
             }
+            if (rdead) {
+                if (!r->dead_shown) {
+                    r->dead_shown = 1;
+                    if (FLD(r->ped, OFF_PED_INVEHICLE, uint8_t)) {
+                        despawn(id);
+                        r->retry_at = now + 3000;
+                    } else if (orig_CPed_InflictDamage) {
+                        STAGE("mp_frame:die");
+                        FLD(r->ped, OFF_PED_ARMOUR, float) = 0;
+                        orig_CPed_InflictDamage(r->ped, NULL, 0, 1000.f, 0, 0);
+                    }
+                }
+                continue;
+            }
+            r->dead_shown = 0;
             STAGE("mp_frame:apply");
             apply_state(r, m, now);
+            if (g_veh_sync) {
+                STAGE("mp_frame:vehicle");
+                remote_vehicle(id, r, m, now);
+            }
         }
     }
     STAGE("game");
@@ -814,6 +1410,20 @@ static void draw_overlay(void)
             font_color(rgba(255, 255, 255, 255));
         }
         draw_text(out.x, out.y, line);
+        if (m->st.wanted > 0 && m->st.wanted <= 6) {
+            /* police stars above the name (']' is the star glyph of the HUD font) */
+            char stars[8];
+            int n = m->st.wanted;
+            memset(stars, ']', (size_t)n);
+            stars[n] = 0;
+            G.CFont_PushState();
+            G.CFont_SetFontStyle(2);
+            G.CFont_SetScale(H / 448.f * g_text_scale * 0.5f, H / 448.f * g_text_scale * 0.9f);
+            font_color(rgba(255, 200, 60, 255));
+            float sy = out.y - H * (m->role == MP_ROLE_OWNER ? 0.062f : 0.038f);
+            draw_text(out.x, sy, stars);
+            G.CFont_PopState();
+        }
         float bw = W * 0.045f, bh = H * 0.007f, bx = out.x - bw / 2;
         float by = out.y + H / 448.f * g_text_scale * 9.5f;
         float hp = m->st.health > 100 ? 1.f : m->st.health / 100.f;
@@ -877,9 +1487,53 @@ static void hook_CMenuManager_Process(void *self)
 /* ---- modern camera: swipe to look, the player runs where the camera looks ---- */
 static volatile int g_cam_modern;
 static volatile int g_on_foot;         /* player ped exists and is not in a vehicle */
+static volatile int g_in_car;
 static pthread_mutex_t g_look_mu = PTHREAD_MUTEX_INITIALIZER;
 static float g_look_dx, g_look_dy;
 static int g_mouse_cam_set;
+
+static volatile float g_car_fov = 80.f;
+static float g_car_pitch;
+
+/* In a car (GTA SA style): a swipe swings the chase camera around the car; the
+ * "string" camera then drifts back behind it by itself. FOV is wider and grows
+ * a little with speed. Runs before the camera is processed this frame. */
+static void car_camera(void *veh)
+{
+    uint8_t *cam = active_cam();
+    float dx, dy;
+    pthread_mutex_lock(&g_look_mu);
+    dx = g_look_dx;
+    dy = g_look_dy;
+    g_look_dx = g_look_dy = 0;
+    pthread_mutex_unlock(&g_look_mu);
+    float *ms = (float *)(G.CPad_NewMouseControllerState + 8);
+    ms[0] = ms[1] = 0;
+    if (!cam)
+        return;
+    int mode = FLD(cam, OFF_CCAM_MODE, int16_t);
+    if (mode != CAM_MODE_STRING && mode != CAM_MODE_BEHINDCAR)
+        return;
+    const float *v = (const float *)((uint8_t *)veh + OFF_PHYS_MOVESPEED);
+    float speed = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    float extra = speed * 20.f;
+    FLD(cam, OFF_CCAM_FOV, float) = g_car_fov + (extra > 12.f ? 12.f : extra);
+    if (dx == 0 && dy == 0)
+        return;
+    float c[3], *src = (float *)(cam + OFF_CCAM_SOURCE);
+    ent_get_pos(veh, c);
+    float ox = src[0] - c[0], oy = src[1] - c[1];
+    float a = -dx * 0.006f;
+    float ca = cosf(a), sa = sinf(a);
+    src[0] = c[0] + ox * ca - oy * sa;
+    src[1] = c[1] + ox * sa + oy * ca;
+    g_car_pitch += dy * 0.02f;
+    if (g_car_pitch > 3.f)
+        g_car_pitch = 3.f;
+    if (g_car_pitch < -1.f)
+        g_car_pitch = -1.f;
+    src[2] += dy * 0.02f;
+}
 
 static void hook_CPad_UpdatePads(void)
 {
@@ -895,6 +1549,12 @@ static void hook_CPad_UpdatePads(void)
     }
     if (G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE])
         return;                          /* pause menu uses the pointer itself */
+    void *me = G.FindPlayerPed();
+    void *veh = me && FLD(me, OFF_PED_INVEHICLE, uint8_t) ? FLD(me, OFF_PED_VEHICLE, void *) : NULL;
+    if (veh) {
+        car_camera(veh);
+        return;
+    }
     /* CCam::Using3rdPersonMouseCam: ldrb w8,[m_bUseMouse3rdPerson]; mode == FOLLOWPED */
     *G.CCamera_m_bUseMouse3rdPerson = 1;
     if (!g_mouse_cam_set && G.TheCamera) {
@@ -942,6 +1602,7 @@ static void hook_CGame_Process(void)
     mp_frame();
     void *me = G.FindPlayerPed();
     g_on_foot = me && !FLD(me, OFF_PED_INVEHICLE, uint8_t);
+    g_in_car = me && FLD(me, OFF_PED_INVEHICLE, uint8_t);
 }
 
 static void hook_CHud_Draw(void)
@@ -1072,7 +1733,7 @@ static void default_files_dir(char *out, size_t cap)
 JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativePollUi(JNIEnv *env, jclass cls)
 {
     (void)cls;
-    static char ev[1600];
+    static char ev[4200];
     pthread_mutex_lock(&g_tick_mu);
     int have = rpcc_poll_ui(ev, sizeof ev);
     pthread_mutex_unlock(&g_tick_mu);
@@ -1130,7 +1791,7 @@ JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeLookActive(JNIEnv *env, jclass c
 {
     (void)env;
     (void)cls;
-    return g_ok && g_cam_modern && g_game_running && g_on_foot && G.CCamera_m_bUseMouse3rdPerson &&
+    return g_ok && g_cam_modern && g_game_running && (g_on_foot || g_in_car) && G.CCamera_m_bUseMouse3rdPerson &&
            !(G.FrontEndMenuManager && G.FrontEndMenuManager[OFF_MENU_ACTIVE]);
 }
 
@@ -1142,6 +1803,42 @@ JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeLook(JNIEnv *env, jclass cls, jf
     g_look_dx += dx;
     g_look_dy += dy;
     pthread_mutex_unlock(&g_look_mu);
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetCarFov(JNIEnv *env, jclass cls, jfloat fov)
+{
+    (void)env;
+    (void)cls;
+    g_car_fov = fov < 60.f ? 60.f : fov > 110.f ? 110.f : fov;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetVehSync(JNIEnv *env, jclass cls, jint on)
+{
+    (void)env;
+    (void)cls;
+    g_veh_sync = on;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetRemoteFire(JNIEnv *env, jclass cls, jint on)
+{
+    (void)env;
+    (void)cls;
+    g_remote_fire = on;
+}
+
+/* id of the player whose car the local player can join as passenger, or -1 */
+JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativePassengerPrompt(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return mpn_status() == MPN_CONNECTED ? g_passenger_prompt : -1;
+}
+
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeEnterPassenger(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    g_enter_req = 1;
 }
 
 JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeMarkerPrompt(JNIEnv *env, jclass cls)
@@ -1217,6 +1914,10 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
         e |= got_hook("_ZN4CHud4DrawEv", (void *)hook_CHud_Draw, (void **)&orig_CHud_Draw);
         e |= got_hook("_ZN11CTheScripts7ProcessEv", (void *)hook_CTheScripts_Process,
                       (void **)&orig_CTheScripts_Process);
+        /* damage routing: hits on remote players go to the server */
+        if (got_hook("_ZN4CPed13InflictDamageEPv11eWeaponTypef14ePedPieceTypesh",
+                     (void *)hook_CPed_InflictDamage, (void **)&orig_CPed_InflictDamage) != 0)
+            orig_CPed_InflictDamage = G.CPed_InflictDamage;
         /* optional: the multiplayer works without them */
         if (got_hook("_ZN12CMenuManager7ProcessEv", (void *)hook_CMenuManager_Process,
                      (void **)&orig_CMenuManager_Process) != 0)

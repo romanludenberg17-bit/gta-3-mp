@@ -49,6 +49,10 @@ typedef struct {
     mp_state st;
     uint8_t  role;       /* MP_ROLE_* */
     int      world;      /* virtual world: SYNC is relayed within the same world only */
+    int      need_rejoin;/* RPC queue overflowed: ask the client to rejoin */
+    int      death_n;    /* weapons carried at the last death */
+    uint8_t  death_weapon[13];
+    uint16_t death_ammo[13];
     rel_chan rel;        /* reliable RPCs both ways */
 } client_t;
 
@@ -59,12 +63,17 @@ typedef struct {
 } marker_t;
 
 #define MAX_MARKERS 512
+/* a phone in a lift or switching networks comes back within this time and
+ * keeps its session (the client itself rejoins after GTA3MP_TIMEOUT_MS) */
+#define SERVER_TIMEOUT_MS 30000
 
 static client_t g_cl[GTA3MP_MAX_PLAYERS];
 static marker_t g_markers[MAX_MARKERS];
 static int g_max = GTA3MP_MAX_PLAYERS;
 static sock_t g_sock = SOCK_INVALID;
 static char g_name[32] = "GTA3MP Server";
+static char g_public_ip[16];      /* for LAN discovery answers */
+static uint16_t g_port;
 static volatile sig_atomic_t g_quit;
 
 void logf_(const char *fmt, ...)
@@ -124,12 +133,16 @@ void srv_rpc(int id, const void *data, size_t len)
 {
     if (id < 0) {
         for (int i = 0; i < g_max; i++)
-            if (g_cl[i].used && !g_cl[i].is_bot)
-                rel_send(&g_cl[i].rel, data, len);
+            if (g_cl[i].used && !g_cl[i].is_bot && rel_send(&g_cl[i].rel, data, len) != 0)
+                g_cl[i].need_rejoin = 1;
         return;
     }
-    if (srv_connected(id) && !g_cl[id].is_bot && rel_send(&g_cl[id].rel, data, len) != 0)
-        logf_("player %d: RPC queue full, message dropped", id);
+    if (srv_connected(id) && !g_cl[id].is_bot && rel_send(&g_cl[id].rel, data, len) != 0) {
+        /* the client has not acked for a long time: rather than silently losing
+         * state, make it rejoin (a fresh session gets everything again) */
+        logf_("player %d: RPC queue full, asking the client to rejoin", id);
+        g_cl[id].need_rejoin = 1;
+    }
 }
 
 void srv_chat(int to, uint8_t from, uint32_t color, const char *text)
@@ -235,6 +248,16 @@ void srv_set_role(int id, int role)
     send_roster_all();
 }
 
+int srv_death_weapons(int id, uint8_t *weapon, uint16_t *ammo, int max)
+{
+    if (!srv_connected(id))
+        return 0;
+    int n = g_cl[id].death_n < max ? g_cl[id].death_n : max;
+    memcpy(weapon, g_cl[id].death_weapon, (size_t)n);
+    memcpy(ammo, g_cl[id].death_ammo, (size_t)n * 2);
+    return n;
+}
+
 void srv_set_world(int id, int world)
 {
     if (srv_connected(id))
@@ -298,13 +321,15 @@ static void handle_join(const struct sockaddr_in *from, const pkt_c_join *j)
     }
     for (int i = 0; i < g_max; i++) {
         if (g_cl[i].used && !g_cl[i].is_bot && strcmp(g_cl[i].nick, nick) == 0) {
-            /* the same player reconnecting from a new address (mobile network /
-             * NAT change) while the old session has gone quiet: take it over */
-            if (now_ms() - g_cl[i].last_seen > 2500) {
+            /* the same player reconnecting with a new socket (same phone: same IP)
+             * or from a new network while the old session has gone quiet:
+             * take it over. Otherwise the client keeps retrying. */
+            if (g_cl[i].addr.sin_addr.s_addr == from->sin_addr.s_addr ||
+                now_ms() - g_cl[i].last_seen > 2500) {
                 drop_client(i, "reconnect");
                 break;
             }
-            d.reason = DENY_BAD_NICK;     /* nick already taken */
+            d.reason = DENY_NICK_IN_USE;
             send_to(from, &d, sizeof d);
             return;
         }
@@ -410,9 +435,53 @@ static void handle_rpc(int id, const uint8_t *d, size_t n)
             script_on_marker(id, m, d[0] == RPC_C_MARKER_IN);
         break;
     }
-    case RPC_C_DEATH:
-        script_on_death(id);
+    case RPC_C_HIT: {
+        int victim = rpc_ru8(&r);
+        int weapon = rpc_ru8(&r);
+        float dmg = rpc_rf32(&r);
+        int piece = rpc_ru8(&r);
+        if (r.err || victim == id || !srv_connected(victim) || g_cl[victim].world != g_cl[id].world)
+            return;
+        if (!(dmg > 0.f && dmg <= 1000.f))
+            return;
+        /* the attacker reports, the victim's game applies it (anti-cheat: the
+         * game mode can veto with OnPlayerDamage returning false) */
+        if (!script_on_damage(victim, id, weapon, dmg))
+            return;
+        if (g_cl[victim].is_bot)
+            return;
+        rpc_w w;
+        rpc_begin(&w, RPC_S_HIT);
+        rpc_u8(&w, (uint8_t)id);
+        rpc_u8(&w, (uint8_t)weapon);
+        rpc_f32(&w, dmg);
+        rpc_u8(&w, (uint8_t)piece);
+        srv_rpc(victim, w.buf, w.n);
         break;
+    }
+    case RPC_C_DEATH: {
+        int killer = 0xFF, weapon = 0xFF;
+        client_t *c = &g_cl[id];
+        c->death_n = 0;
+        if (n > 1) {
+            killer = rpc_ru8(&r);
+            weapon = rpc_ru8(&r);
+            int cnt = rpc_ru8(&r);
+            for (int k = 0; k < cnt && !r.err; k++) {
+                int wt = rpc_ru8(&r);
+                int am = rpc_ru16(&r);
+                if (!r.err && c->death_n < 13 && wt > 0 && wt < 13 && am > 0) {
+                    c->death_weapon[c->death_n] = (uint8_t)wt;
+                    c->death_ammo[c->death_n] = (uint16_t)am;
+                    c->death_n++;
+                }
+            }
+        }
+        if (killer == id || !srv_connected(killer))
+            killer = -1;
+        script_on_death(id, killer, weapon == 0xFF ? -1 : weapon);
+        break;
+    }
     case RPC_C_SPAWN:
         script_on_spawn(id);
         break;
@@ -427,6 +496,19 @@ static void handle_packet(const struct sockaddr_in *from, const uint8_t *buf, si
     if (h->magic != GTA3MP_PROTO_MAGIC)
         return;
 
+    if (h->type == PKT_C_DISCOVER) {
+        if (n >= sizeof(pkt_discover)) {
+            pkt_discover r;
+            memset(&r, 0, sizeof r);
+            mp_hdr_init(&r.h, PKT_S_DISCOVER);
+            r.nonce = ((const pkt_discover *)buf)->nonce;
+            r.port = g_port;
+            snprintf(r.name, sizeof r.name, "%s", g_name);
+            snprintf(r.public_ip, sizeof r.public_ip, "%s", g_public_ip);
+            send_to(from, &r, sizeof r);
+        }
+        return;
+    }
     if (h->type == PKT_C_JOIN) {
         if (n >= sizeof(pkt_c_join))
             handle_join(from, (const pkt_c_join *)buf);
@@ -450,8 +532,8 @@ static void handle_packet(const struct sockaddr_in *from, const uint8_t *buf, si
             handle_sync(id, (const pkt_c_sync *)buf);
         break;
     case PKT_C_REL: {
-        const uint8_t *d;
-        size_t dl;
+        const uint8_t *d = NULL;
+        size_t dl = 0;
         int ok = rel_accept(&c->rel, buf, n, &d, &dl);
         pkt_rel_ack a;
         mp_hdr_init(&a.h, PKT_S_REL_ACK);
@@ -621,6 +703,9 @@ static void print_banner(int port, int use_upnp, int ask_ip)
         snprintf(pub, sizeof pub, "%s", g_upnp.external_ip);
     else if (ask_ip)
         net_public_ip(pub, sizeof pub);
+    if (strlen(pub) < sizeof g_public_ip)
+        snprintf(g_public_ip, sizeof g_public_ip, "%s", pub);
+    g_port = (uint16_t)port;
 
     printf("\n==============================================================\n");
     printf("  Сервер GTA3MP \"%s\" запущен (UDP порт %d)\n\n", g_name, port);
@@ -672,6 +757,65 @@ static sock_t open_server_socket(int port)
     return sk;
 }
 
+/* The server must run for days without a restart:
+ *  - the address it is bound to can vanish (Wi-Fi reconnect, DHCP, sleep):
+ *    reopen the socket, on any address if needed;
+ *  - routers forget UPnP mappings (reboot, lease): renew it every 10 minutes;
+ *  - a socket that keeps failing is replaced. */
+static int g_sock_errors;
+
+static void net_maintain(uint64_t t, int port, int use_upnp)
+{
+    static uint64_t next_check, next_upnp;
+    if (!next_check) {
+        next_check = t + 30000;
+        next_upnp = t + 600000;
+    }
+    int reopen = g_sock_errors > 200;
+    if (t >= next_check) {
+        next_check = t + 30000;
+        if (g_bind_ip[0]) {
+            /* is the bound address still ours? (a test bind to port 0) */
+            sock_t probe = socket(AF_INET, SOCK_DGRAM, 0);
+            struct sockaddr_in a;
+            memset(&a, 0, sizeof a);
+            a.sin_family = AF_INET;
+            if (probe != SOCK_INVALID && inet_pton(AF_INET, g_bind_ip, &a.sin_addr) == 1 &&
+                bind(probe, (struct sockaddr *)&a, sizeof a) != 0) {
+                logf_("address %s is gone (network changed): listening on all addresses", g_bind_ip);
+                g_bind_ip[0] = 0;
+                reopen = 1;
+            }
+            if (probe != SOCK_INVALID)
+                sock_close(probe);
+        }
+    }
+    if (reopen) {
+        sock_t ns = open_server_socket(port);
+        if (ns == SOCK_INVALID && g_bind_ip[0]) {
+            g_bind_ip[0] = 0;
+            ns = open_server_socket(port);
+        }
+        if (ns == SOCK_INVALID) {
+            sock_close(g_sock);           /* free the port, then bind again */
+            g_sock = open_server_socket(port);
+        } else {
+            sock_close(g_sock);
+            g_sock = ns;
+        }
+        if (g_sock != SOCK_INVALID)
+            sock_nonblock(g_sock);
+        logf_("server socket reopened (%s)", g_sock != SOCK_INVALID ? "ok" : "FAILED, retrying");
+        g_sock_errors = g_sock == SOCK_INVALID ? 201 : 0;
+    }
+    if (use_upnp && t >= next_upnp) {
+        next_upnp = t + 600000;
+        char err[160];
+        if (upnp_open_port(&g_upnp, port, "GTA3MP Server", err, sizeof err) != 0)
+            logf_("UPnP: renewing the port mapping failed: %s", err);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int port = GTA3MP_DEFAULT_PORT, want_bot = 0, use_upnp = 0, ask_ip = 1;
@@ -711,6 +855,14 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
 #ifdef _WIN32
     SetConsoleCtrlHandler(on_console_event, TRUE);
+    {
+        /* QuickEdit: a click into the console window freezes the whole server
+         * until a key is pressed ("the server hangs, restart it") - turn it off */
+        HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD mode;
+        if (GetConsoleMode(in, &mode))
+            SetConsoleMode(in, (mode & ~(DWORD)ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
+    }
 #endif
     if (net_init() != 0) {
         fprintf(stderr, "network init failed\n");
@@ -757,15 +909,27 @@ int main(int argc, char **argv)
     console_start();
     uint64_t next_roster = now_ms() + GTA3MP_ROSTER_MS;
     while (!g_quit) {
-        int r = sock_wait(g_sock, 20);
-        if (r > 0) {
+        int r = g_sock != SOCK_INVALID ? sock_wait(g_sock, 20) : -1;
+        if (g_sock == SOCK_INVALID) {
+            sleep_ms_(20);
+            g_sock_errors = 201;
+        } else if (r < 0) {
+            g_sock_errors++;
+            sleep_ms_(5);
+        } else if (r > 0) {
             uint8_t buf[2048];
             for (int k = 0; k < 1024; k++) {
                 struct sockaddr_in from;
                 socklen_t_ fl = sizeof from;
                 int n = (int)recvfrom(g_sock, (char *)buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
-                if (n <= 0)
+                if (n < 0) {
+                    if (!sock_would_block())
+                        g_sock_errors++;
                     break;
+                }
+                if (n == 0)
+                    break;
+                g_sock_errors = 0;
                 handle_packet(&from, buf, (size_t)n);
             }
         }
@@ -774,15 +938,24 @@ int main(int argc, char **argv)
             console_line(line);
         uint64_t t = now_ms();
         for (int i = 0; i < g_max; i++)
-            if (g_cl[i].used && !g_cl[i].is_bot && t - g_cl[i].last_seen > GTA3MP_TIMEOUT_MS)
+            if (g_cl[i].used && !g_cl[i].is_bot && t - g_cl[i].last_seen > SERVER_TIMEOUT_MS)
                 drop_client(i, "timeout");
         if (t >= next_roster) {
             send_roster_all();
             next_roster = t + GTA3MP_ROSTER_MS;
         }
+        for (int i = 0; i < g_max; i++)
+            if (g_cl[i].used && g_cl[i].need_rejoin) {
+                pkt_s_kick k;
+                mp_hdr_init(&k.h, PKT_S_KICK);
+                snprintf(k.reason, sizeof k.reason, "%s", GTA3MP_KICK_REJOIN);
+                send_to(&g_cl[i].addr, &k, sizeof k);
+                drop_client(i, "resync");
+            }
         bot_tick(t);
         script_tick(t);
         pump_rel(t);
+        net_maintain(t, port, use_upnp);
     }
     for (int i = 0; i < g_max; i++)
         if (g_cl[i].used && !g_cl[i].is_bot)

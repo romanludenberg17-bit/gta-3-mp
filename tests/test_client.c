@@ -126,7 +126,7 @@ static void f_sprite(int h, int s) { (void)h; if (s == 17) n_sprite++; }
 static void f_override(const float *p, float h) { (void)p; (void)h; n_override++; }
 static int n_place, n_rect, n_special, n_setmodel, n_delrw;
 static char last_special[32];
-static uint8_t fake_streaminfo[100 * 0x20];
+static uint8_t fake_streaminfo[200 * 0x20];
 static _Bool f_finditem(void *dir, const char *name, uint32_t *pos, uint32_t *size);
 static void f_special(int mi, const char *name, int flags)
 {
@@ -166,6 +166,91 @@ static uint8_t fake_menu[0x800], fake_mouse3rd, fake_mouse[0x20] __attribute__((
 static int n_dosettings, n_menu_process;
 static void f_dosettings(void *m) { if (m == fake_menu) n_dosettings++; fake_menu[OFF_MENU_ACTIVE] = 0; }
 static void f_menu_process(void *m) { (void)m; n_menu_process++; }
+
+/* ---- vehicle / combat fakes (0.5.0) ---- */
+#define VPOOL_N 8
+static uint8_t vpool_entries[VPOOL_N * VEH_POOL_STRIDE] __attribute__((aligned(16)));
+static int8_t vpool_flags[VPOOL_N];
+static struct { uint8_t *entries; int8_t *flags; int size; int alloc; } fake_vpool;
+static void *fake_vpool_ptr = &fake_vpool;
+static void *fake_auto_vtbl[2 + 8], *fake_boat_vtbl[2 + 8];
+static int n_veh_new, n_veh_free, n_blowup, n_warp, n_give, n_fire, n_inflict, n_clearw, last_inflict_weapon;
+static void *last_inflict_by;
+static uint8_t fake_winfo[0x100];
+static void *f_veh_new(unsigned long sz)
+{
+    (void)sz;
+    for (int i = 0; i < VPOOL_N; i++)
+        if (vpool_flags[i] < 0) {
+            vpool_flags[i] = 0;
+            memset(vpool_entries + i * VEH_POOL_STRIDE, 0, VEH_POOL_STRIDE);
+            n_veh_new++;
+            return vpool_entries + i * VEH_POOL_STRIDE;
+        }
+    return NULL;
+}
+static void f_veh_delete(void *v)
+{
+    vpool_flags[((uint8_t *)v - vpool_entries) / VEH_POOL_STRIDE] = (int8_t)0x80;
+    n_veh_free++;
+}
+static void f_auto_ctor(void *v, int model, uint8_t by)
+{
+    *(void **)v = &fake_auto_vtbl[2];
+    FLD(v, OFF_ENT_MODEL, int16_t) = (int16_t)model;
+    FLD(v, OFF_VEH_CREATEDBY, uint8_t) = by;
+    FLD(v, OFF_VEH_HEALTH, float) = 1000.f;
+}
+static void f_blowup(void *v, void *c) { (void)c; n_blowup++; ent_set_status(v, STATUS_WRECKED); }
+static void f_warp(void *ped, void *v)
+{
+    n_warp++;
+    FLD(ped, OFF_PED_VEHICLE, void *) = v;
+    FLD(ped, OFF_PED_INVEHICLE, uint8_t) = 1;
+    FLD(ped, OFF_PED_STATE, int) = PED_STATE_DRIVING;
+    if (FLD(ped, OFF_PED_OBJECTIVE, int) == OBJ_ENTER_AS_DRIVER)
+        FLD(v, OFF_VEH_DRIVER, void *) = ped;
+    else
+        for (int k = 0; k < VEH_MAX_PASSENGERS; k++)
+            if (!FLD(v, OFF_VEH_PASSENGERS + k * 8, void *)) {
+                FLD(v, OFF_VEH_PASSENGERS + k * 8, void *) = ped;
+                break;
+            }
+    ent_set_status(v, ped == local_ped ? STATUS_PLAYER : STATUS_PHYSICS);   /* like the game */
+}
+static void f_prune(void *e) { (void)e; }
+static int f_give(void *ped, int type, unsigned ammo)
+{
+    n_give++;
+    FLD(ped, OFF_PED_WEAPONS + type * WEAPON_STRIDE, int) = type;
+    FLD(ped, OFF_PED_WEAPONS + type * WEAPON_STRIDE + WEAPON_OFF_AMMO, int) += (int)ammo;
+    return type;
+}
+static void f_setweapon(void *ped, int slot) { FLD(ped, OFF_PED_CURWEAPON, int8_t) = (int8_t)slot; }
+static void f_clearw(void *ped) { n_clearw++; memset((uint8_t *)ped + OFF_PED_WEAPONS, 0, 13 * WEAPON_STRIDE); }
+static uint8_t *f_winfo(int t) { (void)t; return fake_winfo; }
+static uint8_t f_fire(void *w, void *shooter, float *t) { (void)w; (void)shooter; (void)t; n_fire++; return 1; }
+static uint8_t f_inflict(void *ped, void *by, int w, float dmg, int piece, uint8_t dir)
+{
+    (void)piece; (void)dir;
+    n_inflict++;
+    last_inflict_by = by;
+    last_inflict_weapon = w;
+    FLD(ped, OFF_PED_HEALTH, float) -= dmg;
+    if (FLD(ped, OFF_PED_HEALTH, float) <= 0)
+        FLD(ped, OFF_PED_STATE, int) = PED_STATE_DEAD;
+    return 1;
+}
+static int fake_ngen;
+static uint8_t fake_gens[160 * 0x48];
+static int f_cargen(float x, float y, float z, float a, int m, short c1, short c2, uint8_t f, uint8_t al,
+                    uint8_t l, uint16_t mi, uint16_t ma)
+{
+    (void)x; (void)y; (void)z; (void)a; (void)m; (void)c1; (void)c2; (void)f; (void)al; (void)l; (void)mi; (void)ma;
+    return fake_ngen++;
+}
+static int n_genon;
+static void f_genon(void *g) { assert((uint8_t *)g >= fake_gens && (uint8_t *)g < fake_gens + sizeof fake_gens); n_genon++; }
 
 static void setup_fake_game(void)
 {
@@ -249,6 +334,34 @@ static void setup_fake_game(void)
     G.CStreaming_ms_aInfoForModel = fake_streaminfo;
     G.CDirectory_FindItem = f_finditem;
     G.CStreaming_ms_pExtraObjectsDir = &fake_dir_ptr;
+    for (int i = 0; i < VPOOL_N; i++)
+        vpool_flags[i] = (int8_t)0x80;
+    fake_vpool.entries = vpool_entries;
+    fake_vpool.flags = vpool_flags;
+    fake_vpool.size = VPOOL_N;
+    G.CPools_ms_pVehiclePool = &fake_vpool_ptr;
+    fake_auto_vtbl[2 + 1] = (void *)f_veh_delete;
+    fake_boat_vtbl[2 + 1] = (void *)f_veh_delete;
+    G.vtbl_CAutomobile = fake_auto_vtbl;
+    G.vtbl_CBoat = fake_boat_vtbl;
+    G.CVehicle_new = f_veh_new;
+    G.CAutomobile_ctor = f_auto_ctor;
+    G.CBoat_ctor = f_auto_ctor;
+    G.CAutomobile_BlowUpCar = f_blowup;
+    G.CBoat_BlowUpCar = f_blowup;
+    G.CPed_WarpPedIntoCar = f_warp;
+    G.CEntity_PruneReferences = f_prune;
+    G.CPed_GiveWeapon = f_give;
+    G.CPed_SetCurrentWeapon = f_setweapon;
+    G.CPed_ClearWeapons = f_clearw;
+    G.CWeaponInfo_GetWeaponInfo = f_winfo;
+    G.CWeapon_Fire = f_fire;
+    G.CPed_InflictDamage = f_inflict;
+    orig_CPed_InflictDamage = f_inflict;
+    G.CTheCarGenerators_CreateCarGenerator = f_cargen;
+    G.CTheCarGenerators_CarGeneratorArray = fake_gens;
+    G.CTheCarGenerators_NumOfCarGenerators = &fake_ngen;
+    G.CCarGenerator_SwitchOn = f_genon;
     G.FrontEndMenuManager = fake_menu;
     G.CMenuManager_DoSettingsBeforeStartingAGame = f_dosettings;
     G.CCamera_m_bUseMouse3rdPerson = &fake_mouse3rd;
@@ -310,6 +423,85 @@ static void bot(int port, int run_ms, float x)
         sendto(s, &sy, sizeof sy, 0, (struct sockaddr *)&a, sizeof a);
         char buf[2048];
         while (recv(s, buf, sizeof buf, MSG_DONTWAIT) > 0) { }
+        sleep_ms(50);
+    }
+    pkt_c_leave l;
+    mp_hdr_init(&l.h, PKT_C_LEAVE);
+    sendto(s, &l, sizeof l, 0, (struct sockaddr *)&a, sizeof a);
+    _exit(0);
+}
+
+/* a bot that drives a car, shoots the Tester (RPC_C_HIT), blows the car up,
+ * gets out and fires a pistol */
+static void bot_driver(int port, int run_ms)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    pkt_c_join j = {0};
+    mp_hdr_init(&j.h, PKT_C_JOIN);
+    j.version = GTA3MP_PROTO_VERSION;
+    j.session = 77;
+    strcpy(j.nick, "Driver");
+    sendto(s, &j, sizeof j, 0, (struct sockaddr *)&a, sizeof a);
+    pkt_c_sync sy = {0};
+    mp_hdr_init(&sy.h, PKT_C_SYNC);
+    sy.st.pos[0] = 60; sy.st.pos[1] = 5; sy.st.pos[2] = 7;
+    sy.st.health = 100;
+    sy.st.veh_right[0] = 1; sy.st.veh_fwd[1] = 1;
+    int tester = -1, hit_sent = 0;
+    uint64_t t0 = now_ms(), next_rel = 0;
+    while (now_ms() - t0 < (uint64_t)run_ms) {
+        uint64_t t = now_ms() - t0;
+        if (t < 3000) {
+            sy.st.flags = MP_FLAG_IN_VEHICLE | (t > 2000 ? MP_FLAG_WRECKED : 0);
+            sy.st.veh_model = 111;
+            sy.st.veh_type = MP_VEH_CAR;
+            sy.st.veh_health = 900;
+            sy.st.weapon = 0;
+        } else {
+            sy.st.flags = MP_FLAG_FIRING;
+            sy.st.veh_model = 0;
+            sy.st.veh_type = 0;
+            sy.st.weapon = 2;
+            sy.st.pos[0] = 64;
+        }
+        sy.seq++;
+        sendto(s, &sy, sizeof sy, 0, (struct sockaddr *)&a, sizeof a);
+        uint8_t buf[2048];
+        ssize_t n;
+        while ((n = recv(s, buf, sizeof buf, MSG_DONTWAIT)) > 0) {
+            const mp_hdr *h = (const mp_hdr *)buf;
+            if (h->type == PKT_S_ROSTER) {
+                const pkt_s_roster *r = (const pkt_s_roster *)buf;
+                for (int i = 0; i < r->count; i++)
+                    if (!strcmp(r->e[i].nick, "Tester"))
+                        tester = r->e[i].id;
+            } else if (h->type == PKT_S_REL) {          /* ack everything */
+                pkt_rel_ack ack;
+                mp_hdr_init(&ack.h, PKT_C_REL_ACK);
+                ack.ack = ((const pkt_rel *)buf)->seq;
+                sendto(s, &ack, sizeof ack, 0, (struct sockaddr *)&a, sizeof a);
+            } else if (h->type == PKT_S_REL_ACK && ((const pkt_rel_ack *)buf)->ack >= 1) {
+                hit_sent = 2;
+            }
+        }
+        if (tester >= 0 && hit_sent < 2 && now_ms() >= next_rel && t > 800) {
+            pkt_rel p;
+            mp_hdr_init(&p.h, PKT_C_REL);
+            p.seq = 1;
+            uint8_t d[8] = {RPC_C_HIT, (uint8_t)tester, 2};
+            float dmg = 25.f;
+            memcpy(d + 3, &dmg, 4);
+            d[7] = 3;
+            p.len = 8;
+            memcpy(p.data, d, 8);
+            sendto(s, &p, REL_PKT_SIZE(8), 0, (struct sockaddr *)&a, sizeof a);
+            next_rel = now_ms() + 150;
+            hit_sent = 1;
+        }
         sleep_ms(50);
     }
     pkt_c_leave l;
@@ -606,6 +798,82 @@ int main(int argc, char **argv)
         CHECK(died && spawned);
         ent_set_pos(local_ped, (float[3]){10, 20, 30});
         printf("  server RPCs (money, marker, dialog, gametext, pos, health, death): OK\n");
+    }
+
+    /* 0.5.0: vehicles, hits, kill credit, weapons */
+    {
+        pid_t d = fork();
+        if (d == 0)
+            bot_driver(port, 5500);
+        FLD(local_ped, OFF_PED_HEALTH, float) = 100.f;
+        run_frames(1800);
+        int id = -1;
+        for (int i = 0; i < GTA3MP_MAX_PLAYERS; i++)
+            if (mpn_remote[i].used && !strcmp(mpn_remote[i].nick, "Driver")) id = i;
+        CHECK(id >= 0 && g_rp[id].ped && g_rp[id].veh);
+        void *v = g_rp[id].veh;
+        CHECK(FLD(g_rp[id].ped, OFF_PED_VEHICLE, void *) == v && FLD(v, OFF_VEH_DRIVER, void *) == g_rp[id].ped);
+        CHECK(FLD(v, OFF_VEH_DOORLOCK, int) == CARLOCK_LOCKED && ent_status(v) == STATUS_PHYSICS);
+        float vp[3];
+        ent_get_pos(v, vp);
+        CHECK(fabsf(vp[0] - 60.f) < 1.f && FLD(v, OFF_ENT_MODEL, int16_t) == 111);
+        /* the Driver's hit arrived and was applied by our game, credited to the Driver */
+        CHECK(n_inflict >= 1 && last_inflict_weapon == 2 && FLD(local_ped, OFF_PED_HEALTH, float) == 75.f);
+        CHECK(last_inflict_by == g_rp[id].ped);
+        /* passenger: the local player gets into the Driver's car */
+        CHECK(Java_com_gta3mp_MP_nativePassengerPrompt(NULL, NULL) < 0);     /* too far */
+        ent_set_pos(local_ped, (float[3]){61, 5, 7});
+        run_frames(60);
+        CHECK(Java_com_gta3mp_MP_nativePassengerPrompt(NULL, NULL) == id);
+        Java_com_gta3mp_MP_nativeEnterPassenger(NULL, NULL);
+        run_frames(60);
+        CHECK(FLD(local_ped, OFF_PED_VEHICLE, void *) == v && ent_status(v) == STATUS_PHYSICS);
+        mp_state me;
+        CHECK(build_local_state(&me) && (me.flags & MP_FLAG_PASSENGER) && me.veh_owner == id);
+        FLD(local_ped, OFF_PED_VEHICLE, void *) = NULL;                   /* got out */
+        FLD(local_ped, OFF_PED_INVEHICLE, uint8_t) = 0;
+        FLD(v, OFF_VEH_PASSENGERS, void *) = NULL;
+        ent_set_pos(local_ped, (float[3]){10, 20, 30});
+        /* we shoot the Driver: our game's damage goes to the server, not to the copy */
+        float hp = FLD(g_rp[id].ped, OFF_PED_HEALTH, float);
+        CHECK(hook_CPed_InflictDamage(g_rp[id].ped, local_ped, 3, 30.f, 0, 0) == 0);
+        CHECK(FLD(g_rp[id].ped, OFF_PED_HEALTH, float) == hp);
+        /* a remote copy's drawn shots never hurt us directly */
+        int ni = n_inflict;
+        CHECK(hook_CPed_InflictDamage(local_ped, g_rp[id].ped, 2, 10.f, 0, 0) == 0 && n_inflict == ni);
+        run_frames(1600);
+        CHECK(n_blowup == 1);                       /* WRECKED once */
+        /* out of the car with a pistol, firing */
+        CHECK(g_rp[id].ped && !FLD(g_rp[id].ped, OFF_PED_INVEHICLE, uint8_t));
+        CHECK(g_rp[id].weapon == 2 && n_fire > 0);
+        CHECK(g_rp[id].veh == v && puppet_veh(v));  /* the wreck stays where it was left */
+        int found = 0;
+        for (int k = 0; k < mpn_chat_count; k++)
+            if (strstr(mpn_chat[k].text, "dmg Driver<-Tester w3 30")) found = 1;
+        CHECK(found);
+        /* killed now: the death names the Driver (last attacker) and lists our weapons */
+        mpn_send_chat("/gun");
+        run_frames(400);
+        CHECK(FLD(local_ped, OFF_PED_WEAPONS + 2 * WEAPON_STRIDE, int) == 2);
+        FLD(local_ped, OFF_PED_STATE, int) = PED_STATE_DEAD;
+        run_frames(400);
+        FLD(local_ped, OFF_PED_STATE, int) = 1;
+        char want[64];
+        snprintf(want, sizeof want, "you died killer=%d weapon=2", id);
+        found = 0;
+        int carried = 0;
+        for (int k = 0; k < mpn_chat_count; k++) {
+            if (strstr(mpn_chat[k].text, want)) found = 1;
+            if (strstr(mpn_chat[k].text, "carried 2 45")) carried = 1;
+        }
+        if (!found || !carried)
+            for (int k = 0; k < mpn_chat_count; k++) fprintf(stderr, "chat: %s\n", mpn_chat[k].text);
+        CHECK(found && carried);
+        waitpid(d, NULL, 0);
+        run_frames(1500);
+        CHECK(n_veh_free >= 1 && !g_rp[id].veh);    /* the Driver left: its car is removed */
+        CHECK(n_genon >= 10);                       /* parked cars registered at the free-roam start */
+        printf("  vehicles, passenger seat, hits, kill credit, weapons, parked cars: OK\n");
     }
 
     /* chat round trip through the server */

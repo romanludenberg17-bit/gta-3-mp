@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.4.0";
+    public static final String VERSION = "0.5.0";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -58,6 +58,11 @@ public final class MP {
     static native void nativeSetCamera(int modern);
     static native int nativeLookActive();
     static native void nativeLook(float dx, float dy);
+    static native void nativeSetCarFov(float fov);
+    static native void nativeSetRemoteFire(int on);
+    static native void nativeSetVehSync(int on);
+    static native int nativePassengerPrompt();
+    static native void nativeEnterPassenger();
 
     static TextView chatView, gameText;
     static Button menuButton;
@@ -148,6 +153,9 @@ public final class MP {
     public static void onCreate(Activity a) {
         try {
             act = a;
+            fullscreen();
+            try { DataMods.apply(a, a.getSharedPreferences(PREFS, 0).getInt("gta4_driving", 1) == 1); }
+            catch (Throwable t) { }
             Ui.init(a);
             ui = new Handler(Looper.getMainLooper());
             File dir = filesDir();
@@ -170,6 +178,17 @@ public final class MP {
         File cf = crashFile();
         String crash = cf.exists() ? readFile(cf) : null;
         if (crash != null) {
+            if (crash.indexOf("stage: remote_fire") >= 0 || crash.indexOf("stage: remote_weapon") >= 0) {
+                prefs().edit().putInt("remote_fire", 0).commit();
+                crash = "Отрисовка выстрелов других игроков отключена (вылет). Включить: «Чат» (долгое "
+                    + "нажатие) → Управление.\n\n" + crash;
+            }
+            if (crash.indexOf("stage: veh") >= 0 || crash.indexOf("stage: warp") >= 0
+                    || crash.indexOf("stage: mp_frame:veh") >= 0) {
+                prefs().edit().putInt("veh_sync", 0).commit();
+                crash = "Синхронизация машин отключена (вылет в её коде). Включить: «Чат» (долгое "
+                    + "нажатие) → Управление.\n\n" + crash;
+            }
             if (crash.indexOf("stage: autostart") >= 0) {
                 prefs().edit().putInt("autostart", 0).commit();
                 crash = "Автовход в онлайн отключён (вылет при старте новой игры). Включить снова: "
@@ -284,7 +303,7 @@ public final class MP {
         }
     }
 
-    static Button actionButton;
+    static Button actionButton, passengerButton;
 
     /** "Действие": houses, shops, gangs open only on this button, never by themselves */
     static void updateActionButton() {
@@ -300,6 +319,18 @@ public final class MP {
         }
         boolean show = !dialogOpen && nativeGameRunning() != 0 && nativeMarkerPrompt() >= 0;
         actionButton.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (passengerButton == null || passengerButton.getParent() == null) {
+            passengerButton = Ui.button("🚗  Сесть пассажиром", true, new View.OnClickListener() {
+                public void onClick(View v) { nativeEnterPassenger(); }
+            });
+            passengerButton.setVisibility(View.GONE);
+            FrameLayout.LayoutParams lp = Ui.at(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, 0);
+            lp.bottomMargin = Ui.dp(108);
+            act.addContentView(passengerButton, lp);
+        }
+        boolean pass = !dialogOpen && nativeGameRunning() != 0 && nativePassengerPrompt() >= 0;
+        passengerButton.setVisibility(pass ? View.VISIBLE : View.GONE);
     }
 
     static String esc(String s) {
@@ -486,7 +517,25 @@ public final class MP {
     static void applyControls() {
         SharedPreferences p = prefs();
         nativeSetCamera(p.getInt("cam_modern", 1));
+        nativeSetCarFov(p.getFloat("car_fov", 80f));
+        nativeSetRemoteFire(p.getInt("remote_fire", 1));
+        nativeSetVehSync(p.getInt("veh_sync", 1));
     }
+
+    /** the game under the camera cut-out too (no black bar), no system bars */
+    static void fullscreen() {
+        try {
+            android.view.Window w = act.getWindow();
+            android.view.WindowManager.LayoutParams lp = w.getAttributes();
+            lp.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30 ? 3 : 1;
+            w.setAttributes(lp);
+        } catch (Throwable t) { }
+        try {
+            act.getWindow().getDecorView().setSystemUiVisibility(0x1706);   // immersive sticky
+        } catch (Throwable t) { }
+    }
+
+    static final float[] FOVS = {70f, 80f, 90f, 100f};
 
     // ------------------------------------------------------------ controls
     static final float[] SENS = {0.5f, 0.75f, 1f, 1.5f, 2f, 3f};
@@ -520,6 +569,44 @@ public final class MP {
         panel.row("↕  Инверсия по вертикали\t" + (inv ? "вкл" : "выкл"), new View.OnClickListener() {
             public void onClick(View v) {
                 p.edit().putInt("cam_invert", inv ? 0 : 1).commit();
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        final float fov = p.getFloat("car_fov", 80f);
+        panel.row("🚗  Обзор в машине (FOV)\t" + (int) fov + "°", new View.OnClickListener() {
+            public void onClick(View v) {
+                int i = 0;
+                while (i < FOVS.length && FOVS[i] <= fov + 0.5f) i++;
+                p.edit().putFloat("car_fov", FOVS[i % FOVS.length]).commit();
+                applyControls();
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        final boolean gta4 = p.getInt("gta4_driving", 1) == 1;
+        panel.row("🏁  Вождение как в GTA 4\t" + (gta4 ? "вкл" : "выкл"), new View.OnClickListener() {
+            public void onClick(View v) {
+                p.edit().putInt("gta4_driving", gta4 ? 0 : 1).commit();
+                toast("Вождение применится после перезапуска игры");
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        final boolean fire = p.getInt("remote_fire", 1) == 1;
+        panel.row("🔫  Выстрелы других игроков\t" + (fire ? "видны" : "скрыты"), new View.OnClickListener() {
+            public void onClick(View v) {
+                p.edit().putInt("remote_fire", fire ? 0 : 1).commit();
+                applyControls();
+                panel.close();
+                showControlsDialog();
+            }
+        });
+        final boolean vs = p.getInt("veh_sync", 1) == 1;
+        panel.row("🚙  Машины других игроков\t" + (vs ? "вкл" : "выкл"), new View.OnClickListener() {
+            public void onClick(View v) {
+                p.edit().putInt("veh_sync", vs ? 0 : 1).commit();
+                applyControls();
                 panel.close();
                 showControlsDialog();
             }

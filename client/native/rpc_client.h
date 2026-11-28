@@ -30,6 +30,10 @@ void rpcc_dialog_response(int id, int button, int item, const char *text);
 int  rpcc_local_skin(void);
 /* global marker the player stands in (-1 = none) and its "Действие" button */
 int  rpcc_marker_prompt(void);
+/* implemented in main.c */
+#include "../../shared/reliable.h"
+void mp_apply_hit(void *ped, int attacker, int weapon, float dmg, int piece);
+void mp_death_info(void *ped, rpc_w *w);
 void rpcc_marker_action(void);
 
 #endif

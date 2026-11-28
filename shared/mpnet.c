@@ -46,6 +46,9 @@ static uint32_t g_session;
 static int      g_ever_connected;      /* this configuration has been connected before */
 static uint64_t g_sock_opened, g_rx_since_open;
 static rel_chan g_rel;                 /* out: under g_mu; in (expected): ticking thread */
+static uint64_t g_cfg_time, g_next_discover;
+static uint32_t g_discover_nonce;
+static int      g_lan_switched;
 
 #define LOG(...) do { if (mpn_log) mpn_log(__VA_ARGS__); } while (0)
 
@@ -125,7 +128,8 @@ const char *mpn_status_text(void)
 {
     switch (g_status) {
     case MPN_OFF:        return "offline";
-    case MPN_CONNECTING: return "connecting...";
+    case MPN_CONNECTING:
+        return mpn_deny_reason == DENY_NICK_IN_USE ? "nick still online, waiting..." : "connecting...";
     case MPN_CONNECTED:  return "connected";
     case MPN_DENIED:
         switch (mpn_deny_reason) {
@@ -200,6 +204,35 @@ static void on_rpc(const uint8_t *d, size_t n, uint64_t now)
         mpn_rpc_cb(d, n);
 }
 
+static int ip_private(uint32_t a)        /* host order */
+{
+    return (a >> 24) == 10 || (a >> 24) == 127 || (a >> 20) == 0xAC1 || (a >> 16) == 0xC0A8 ||
+           (a >> 22) == (100u << 2 | 1);    /* 100.64/10 */
+}
+
+static void on_discover(const pkt_discover *d, const struct sockaddr_in *from)
+{
+    if (d->nonce != g_discover_nonce || g_lan_switched || g_rx_since_open)
+        return;
+    if (from->sin_addr.s_addr == g_srv.sin_addr.s_addr)
+        return;
+    char want[16], pub[17];
+    inet_ntop(AF_INET, &g_srv.sin_addr, want, sizeof want);
+    memcpy(pub, d->public_ip, 16);
+    pub[16] = 0;
+    /* the same server: it knows its internet address and it is the one typed in,
+     * or it does not know it and the typed address is an internet one */
+    int same = pub[0] ? strcmp(pub, want) == 0 : !ip_private(ntohl(g_srv.sin_addr.s_addr));
+    if (!same || from->sin_port != g_srv.sin_port)
+        return;
+    char got[16];
+    inet_ntop(AF_INET, &from->sin_addr, got, sizeof got);
+    LOG("%s does not answer from inside its network; using the LAN address %s", want, got);
+    g_srv.sin_addr = from->sin_addr;
+    g_lan_switched = 1;
+    g_next_join = 0;
+}
+
 static void handle(const uint8_t *buf, size_t n, uint64_t now)
 {
     if (n < sizeof(mp_hdr))
@@ -223,6 +256,7 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
             mpn_server_name[sizeof mpn_server_name - 1] = 0;
             g_status = MPN_CONNECTED;
             g_ever_connected = 1;
+            mpn_deny_reason = 0;
             LOG("connected to '%s' as id %d", mpn_server_name, mpn_my_id);
             if (mpn_session_cb)
                 mpn_session_cb(1);
@@ -232,6 +266,12 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
     case PKT_S_DENY:
         if (n >= sizeof(pkt_s_deny) && (g_status == MPN_CONNECTING || g_status == MPN_LOST)) {
             int reason = ((const pkt_s_deny *)buf)->reason;
+            if (reason == DENY_NICK_IN_USE) {
+                /* the nick's old session (lost phone connection, second socket)
+                 * is still on the server: it is taken over once it goes quiet */
+                mpn_deny_reason = reason;
+                break;
+            }
             if (reason == DENY_BAD_NICK && g_ever_connected) {
                 /* our old session (old address) is still on the server: it is
                  * released after a few quiet seconds, keep trying */
@@ -246,8 +286,16 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
         if (n >= sizeof(pkt_s_kick)) {
             memcpy(mpn_kick_reason, ((const pkt_s_kick *)buf)->reason, sizeof mpn_kick_reason);
             mpn_kick_reason[sizeof mpn_kick_reason - 1] = 0;
-            g_status = MPN_KICKED;
             reset_session();
+            if (!strcmp(mpn_kick_reason, GTA3MP_KICK_REJOIN)) {
+                /* the server lost track of our session: join again right away */
+                LOG("server asked to rejoin");
+                g_session = new_session_id();
+                g_status = MPN_CONNECTING;
+                g_next_join = 0;
+                break;
+            }
+            g_status = MPN_KICKED;
             LOG("kicked: %s", mpn_kick_reason);
         }
         break;
@@ -303,8 +351,8 @@ static void handle(const uint8_t *buf, size_t n, uint64_t now)
     case PKT_S_REL: {
         if (g_status != MPN_CONNECTED)
             return;
-        const uint8_t *d;
-        size_t dl;
+        const uint8_t *d = NULL;
+        size_t dl = 0;
         if (rel_accept(&g_rel, buf, n, &d, &dl))
             on_rpc(d, dl, now);
         pkt_rel_ack a;
@@ -350,6 +398,9 @@ void mpn_tick(uint64_t now, const mp_state *local)
         g_ever_connected = 0;
         g_sock_opened = now;
         g_rx_since_open = 0;
+        g_cfg_time = now;
+        g_lan_switched = 0;
+        g_discover_nonce = 0;
         if (open_sock() == 0) {
             g_status = MPN_CONNECTING;
             g_next_join = 0;
@@ -371,10 +422,35 @@ void mpn_tick(uint64_t now, const mp_state *local)
 
     uint8_t buf[2048];
     for (int i = 0; i < 256; i++) {
-        ssize_t n = recv(g_sock, buf, sizeof buf, 0);
+        struct sockaddr_in from;
+        socklen_t fl = sizeof from;
+        ssize_t n = recvfrom(g_sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
         if (n <= 0)
             break;
+        if ((size_t)n >= sizeof(pkt_discover) && ((const mp_hdr *)buf)->magic == GTA3MP_PROTO_MAGIC &&
+            ((const mp_hdr *)buf)->type == PKT_S_DISCOVER) {
+            on_discover((const pkt_discover *)buf, &from);
+            continue;
+        }
         handle(buf, (size_t)n, now);
+    }
+    /* the configured address does not answer: maybe it is our own router's
+     * public IP (no NAT loopback). Ask the LAN for the same server. */
+    if ((g_status == MPN_CONNECTING || g_status == MPN_LOST) && !g_lan_switched &&
+        now - g_cfg_time > 2000 && now >= g_next_discover && !g_rx_since_open) {
+        g_next_discover = now + 2000;
+        if (!g_discover_nonce)
+            g_discover_nonce = (uint32_t)now ^ 0x9e3779b9u;
+        pkt_discover d;
+        memset(&d, 0, sizeof d);
+        mp_hdr_init(&d.h, PKT_C_DISCOVER);
+        d.nonce = g_discover_nonce;
+        d.port = ntohs(g_srv.sin_port);
+        int one = 1;
+        setsockopt(g_sock, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+        struct sockaddr_in b = g_srv;
+        b.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        sendto(g_sock, &d, sizeof d, 0, (const struct sockaddr *)&b, sizeof b);
     }
 
     if (g_status == MPN_DENIED || g_status == MPN_KICKED)

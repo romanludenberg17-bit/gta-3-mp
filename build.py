@@ -24,7 +24,7 @@ import subprocess
 import sys
 import zipfile
 
-VERSION_NAME = '0.4.0'
+VERSION_NAME = '0.5.0'
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, 'build')
@@ -36,6 +36,9 @@ import fetch_tools  # noqa: E402
 CACHE = fetch_tools.CACHE
 # arm64 libR1.so of GTA III v1.9 that all offsets in client/native/game.h were taken from
 KNOWN_LIBR1_SHA256 = '71ec310e0c0bbc47d5c2bf0153a476ffe3a18c1ce0eb69185e0a7e6a52ff3873'
+# the same build with the Russian translation (only the language table and the
+# font width tables in .data differ: code and symbols are identical)
+KNOWN_LIBR1_RUS_SHA256 = '4c1b4c2b231366e60f5c0dbc14b07f4807ff628557f15dcb76784c680b9f5292'
 
 
 def run(*cmd, **kw):
@@ -183,6 +186,11 @@ def verify_signature(out_apk):
 def main():
     args = sys.argv[1:]
     variant = 'full'
+    suffix = ''
+    if '--suffix' in args:                       # e.g. --suffix RUS for the translated base APK
+        i = args.index('--suffix')
+        suffix = '-' + args[i + 1]
+        del args[i:i + 2]
     if '--variant' in args:
         i = args.index('--variant')
         variant = args[i + 1] if i + 1 < len(args) else ''
@@ -207,7 +215,7 @@ def main():
     if not os.path.isfile(libr1):
         sys.exit('lib/arm64-v8a/libR1.so not found: GTA III v1.9 arm64 APK required')
     h = sha256(libr1)
-    if h != KNOWN_LIBR1_SHA256:
+    if h not in (KNOWN_LIBR1_SHA256, KNOWN_LIBR1_RUS_SHA256):
         print(f'WARNING: libR1.so sha256 {h} differs from the supported v1.9 build;\n'
               '         structure offsets may be wrong.')
     if os.path.exists(os.path.join(tree, 'classes2.dex')):
@@ -235,13 +243,18 @@ def main():
     print('-- building classes2.dex (com.gta3mp.MP)')
     shutil.copy(build_java(), os.path.join(tree, 'classes2.dex'))
 
+    # optional data mods (game data, never in git): client/assets/gta3mp/{handling.cfg,carcols.dat}
+    if os.path.isdir(os.path.join(ROOT, 'client/assets')):
+        print('-- adding data mods from client/assets (driving handling, car colours)')
+        shutil.copytree(os.path.join(ROOT, 'client/assets'), os.path.join(tree, 'assets'), dirs_exist_ok=True)
+
     print('-- building libgta3mp.so')
     so = build_native(ndk, ['-DGTA3MP_NO_HOOKS'] if variant == 'nohooks' else [])
     shutil.copy(so, os.path.join(tree, 'lib/arm64-v8a/libgta3mp.so'))
     shutil.rmtree(os.path.join(tree, 'lib/armeabi-v7a'), ignore_errors=True)
 
     print('-- signing')
-    out_apk = os.path.join(OUT, f'GTA3MP-v{VERSION_NAME}.apk' if variant == 'full'
+    out_apk = os.path.join(OUT, f'GTA3MP-v{VERSION_NAME}{suffix}.apk' if variant == 'full'
                            else f'GTA3MP-test-{variant}.apk')
     apksign.build_and_sign(tree, out_apk, os.path.join(CACHE, 'testkey.key.pem'),
                            os.path.join(CACHE, 'testkey.x509.pem'))

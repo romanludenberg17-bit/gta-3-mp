@@ -3,8 +3,8 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.4.0** (RP game mode in Lua, skins shop, house interiors, roles, custom overlay UI,
-3D markers, autostart into online, swipe camera).
+UDP server. Current version **0.5.0** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
+skins shop, house interiors, roles, custom overlay UI, 3D markers, autostart, swipe camera).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
 - No game files in git. `build.py <apk>` patches the APK the user supplies.
@@ -115,6 +115,31 @@ AOSP testkey into `tools/cache/` (git-ignored).
 22. **Reconnect**: LOST keeps sending JOIN; with no packet on the socket for 4 s a fresh socket
    is opened (new NAT mapping); DENY_BAD_NICK after a successful session is transient (the old
    session is still on the server for a few seconds).
+
+23. **Protocol v5**: `mp_state` is 88 bytes (vehicle pose/turn/health/colours, wanted, ammo, aim,
+   seat/veh_owner, flags FIRING/PASSENGER/WRECKED). Reliable RPCs up to 4000 bytes are split into
+   900-byte fragments (`REL_MORE`): mobile networks drop ~1500-byte UDP packets.
+24. **Vehicles**: each remote driver gets a local copy (`CVehicle::operator new` + `CAutomobile`/`CBoat`
+   ctor, created-by mission, doors locked, `+0x29c/+0x2a8/+0x2d0`), posed every frame from the state;
+   the remote ped is put in with `CPed::WarpPedIntoCar` (objective `+0x1b0` = 0xf driver / 0xe
+   passenger) and the car status restored afterwards (warp sets PLAYER/PHYSICS by ped type). Out of a
+   car = `unseat()` (null seat pointers, `PruneReferences` on both) + respawn. Copies are deleted
+   with `CWorld::Remove` + vtable[1]; never while the local player sits in one (`g_orphan`).
+   Wrecked flag -> `BlowUpCar` once. Local passenger: "Сесть пассажиром" button.
+25. **Damage**: GOT hook `CPed::InflictDamage`. Hits by the local player (or its car with a weapon,
+   not RAMMED/RUNOVER) on a remote copy -> `RPC_C_HIT`; copies never take local damage; drawn shots
+   of copies never hurt the local player. Victim applies `RPC_S_HIT` via the original
+   InflictDamage (attacker copy as culprit) and reports the killer in `RPC_C_DEATH`. Remote deaths
+   are shown with InflictDamage(1000) on the copy. Weapons: stream `CWeaponInfo+0x4c` model first.
+26. **Server robustness**: nick taken from the same IP = takeover, else `DENY_NICK_IN_USE` (client
+   keeps retrying); RPC queue overflow -> `@rejoin` kick (client rejoins at once); 30 s server
+   timeout; socket re-opened if its address vanished; UPnP renewed every 10 min; Windows QuickEdit
+   off. LAN discovery (`PKT_C_DISCOVER` broadcast) when the typed public IP does not answer.
+27. **Data mods**: `client/assets/gta3mp/handling.cfg` (GTA 4 driving + Kuruma police/taxi) and
+   `carcols.dat` (game data from the user's mods: git-ignored, packaged only if present) are copied
+   by `DataMods` into `<files>/GTA3/data` (originals kept as `.orig`).
+   `build.py --suffix RUS` builds from the Russian translated APK (libR1 sha in
+   `KNOWN_LIBR1_RUS_SHA256`: same code, other .data).
 
 ## 4. Diagnostics
 Crash bisecting on the device: `build.py <apk> --variant resign|no32|nohooks|full` builds

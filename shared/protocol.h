@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 #define GTA3MP_PROTO_MAGIC    0x4D33u      /* "3M" */
-#define GTA3MP_PROTO_VERSION  4
+#define GTA3MP_PROTO_VERSION  5
 #define GTA3MP_DEFAULT_PORT   7777
 #define GTA3MP_MAX_PLAYERS    32
 #define GTA3MP_NICK_LEN       24           /* including NUL */
@@ -36,6 +36,7 @@ enum {
     PKT_C_SYNC      = 2,
     PKT_C_LEAVE     = 4,
     PKT_C_PING      = 8,     /* keep-alive while there is no ped */
+    PKT_C_DISCOVER  = 9,     /* LAN broadcast: is a GTA3MP server here? (pkt_discover) */
     PKT_C_REL       = 20,
     PKT_C_REL_ACK   = 21,
 
@@ -45,6 +46,7 @@ enum {
     PKT_S_ROSTER    = 12,
     PKT_S_SYNC      = 13,
     PKT_S_KICK      = 16,
+    PKT_S_DISCOVER  = 17,    /* answer to PKT_C_DISCOVER (pkt_discover) */
     PKT_S_REL       = 30,
     PKT_S_REL_ACK   = 31,
 };
@@ -58,6 +60,10 @@ enum {
     RPC_C_MARKER_OUT  = 4,   /* u16 marker id */
     RPC_C_DEATH       = 5,   /* (empty) the player died / was arrested */
     RPC_C_SPAWN       = 6,   /* (empty) the player (re)spawned in the world */
+    RPC_C_HIT         = 7,   /* u8 victim id, u8 weapon, f32 damage, u8 body piece:
+                                the local player hurt a remote player (attacker reports) */
+    /* RPC_C_DEATH payload (v5): u8 killer id (0xFF = none), u8 weapon,
+       u8 n, n x (u8 weapon, u16 ammo) = what the player carried */
 
     /* server -> client */
     RPC_S_CHAT        = 1,   /* u8 from, u32 colour 0xRRGGBBAA, text */
@@ -71,6 +77,9 @@ enum {
     RPC_S_SPAWNPOINT  = 9,   /* f32 x, y, z, heading */
     RPC_S_WANTED      = 10,  /* u8 level */
     RPC_S_SKIN        = 11,  /* u16 skin id (shared/skins.h) for the local player */
+    RPC_S_HIT         = 12,  /* u8 attacker id, u8 weapon, f32 damage, u8 body piece */
+    RPC_S_WEAPON      = 13,  /* u8 weapon, u16 ammo: give (adds ammo) */
+    RPC_S_RESET_WEAPONS = 14,/* (empty) take all weapons */
 };
 
 /* dialog styles (SA-MP compatible numbering) */
@@ -80,14 +89,20 @@ enum { DIALOG_MSGBOX = 0, DIALOG_INPUT = 1, DIALOG_LIST = 2, DIALOG_PASSWORD = 3
 enum { MARKER_RED = 0, MARKER_GREEN = 1, MARKER_BLUE = 2, MARKER_WHITE = 3, MARKER_YELLOW = 4 };
 #define MARKER_FLAG_NO_3D   0x01   /* radar blip only */
 #define MARKER_FLAG_NO_BLIP 0x02   /* 3D marker only */
+#define MARKER_FLAG_AUTO    0x04   /* global marker that triggers by walking in (pickups) */
 
-#define GTA3MP_REL_PAYLOAD  1400   /* max RPC size incl. the id byte (one UDP packet < 1500) */
+#define GTA3MP_REL_PAYLOAD  4000   /* max RPC size incl. the id byte (split into fragments) */
+#define GTA3MP_REL_FRAG     900    /* max bytes per UDP packet: mobile networks drop big ones */
 
 enum {
     DENY_VERSION    = 1,
     DENY_FULL       = 2,
     DENY_BAD_NICK   = 3,
+    DENY_NICK_IN_USE = 4,  /* the nick is still connected: the client keeps retrying */
 };
+
+/* kick reason that asks the client to rejoin at once (server-side resync) */
+#define GTA3MP_KICK_REJOIN "@rejoin"
 
 /* Ped move states, numerically equal to the game's eMoveState. */
 enum {
@@ -105,6 +120,12 @@ enum {
 #define MP_FLAG_IN_VEHICLE  0x01
 #define MP_FLAG_DEAD        0x02
 #define MP_FLAG_PAUSED      0x04
+#define MP_FLAG_FIRING      0x08   /* the weapon is firing (remote shots are drawn) */
+#define MP_FLAG_PASSENGER   0x10   /* in vehicle as passenger of player veh_owner */
+#define MP_FLAG_WRECKED     0x20   /* the vehicle blew up */
+
+/* mp_state.veh_type */
+enum { MP_VEH_NONE = 0, MP_VEH_CAR = 1, MP_VEH_BOAT = 2, MP_VEH_OTHER = 3 };
 
 #pragma pack(push, 1)
 
@@ -113,7 +134,8 @@ typedef struct {
     uint8_t  type;       /* PKT_* */
 } mp_hdr;
 
-/* Player state carried by SYNC packets (40 bytes). */
+/* Player state carried by SYNC packets (88 bytes). In a vehicle pos/vel are
+ * the vehicle's. */
 typedef struct {
     float    pos[3];
     float    vel[3];     /* metres per game step (game's m_vecMoveSpeed units) */
@@ -124,8 +146,18 @@ typedef struct {
     uint8_t  weapon;     /* eWeaponType of the current weapon */
     uint16_t model;      /* skin id (shared/skins.h) */
     uint8_t  flags;      /* MP_FLAG_* */
-    uint8_t  reserved;
-    uint32_t reserved2;
+    uint8_t  wanted;     /* police stars 0..6 */
+    uint16_t ammo;       /* ammo of the current weapon */
+    uint8_t  seat;       /* passenger: seat index */
+    uint8_t  veh_owner;  /* passenger: id of the driving player (0xFF = not a player's car) */
+    uint16_t veh_model;  /* vehicle model index (0 = on foot) */
+    uint8_t  veh_col[2];
+    float    veh_right[3];   /* vehicle orientation */
+    float    veh_fwd[3];
+    float    veh_turn[3];    /* m_vecTurnSpeed */
+    float    veh_health;
+    int8_t   aim[3];         /* aim direction * 127 (camera front) */
+    uint8_t  veh_type;       /* MP_VEH_* */
 } mp_state;
 
 typedef struct {
@@ -184,7 +216,7 @@ typedef struct {
     mp_hdr   h;
     uint32_t seq;
     uint16_t len;
-    uint8_t  data[GTA3MP_REL_PAYLOAD];    /* only `len` bytes are sent */
+    uint8_t  data[GTA3MP_REL_FRAG];       /* only (len & 0x7fff) bytes are sent */
 } pkt_rel;
 
 typedef struct {
@@ -197,11 +229,22 @@ typedef struct {
     char     reason[64];
 } pkt_s_kick;
 
+/* LAN discovery: a player in the server's own Wi-Fi who types the public IP
+ * often cannot reach it (routers without NAT loopback); the client then asks
+ * the LAN and switches to the local address of the same server. */
+typedef struct {
+    mp_hdr   h;
+    uint32_t nonce;
+    uint16_t port;
+    char     name[32];
+    char     public_ip[16];  /* server's internet address if known ("" otherwise) */
+} pkt_discover;
+
 #pragma pack(pop)
 
 /* Compile-time layout checks (C11). */
 _Static_assert(sizeof(mp_hdr) == 3, "mp_hdr");
-_Static_assert(sizeof(mp_state) == 40, "mp_state");
+_Static_assert(sizeof(mp_state) == 88, "mp_state");
 _Static_assert(sizeof(pkt_c_join) == 3 + 4 + GTA3MP_NICK_LEN + 4, "pkt_c_join");
 _Static_assert(sizeof(mp_roster_entry) == 4 + GTA3MP_NICK_LEN, "roster entry");
 

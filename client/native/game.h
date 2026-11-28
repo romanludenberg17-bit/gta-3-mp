@@ -38,6 +38,16 @@
 #define WEAPON_STRIDE      0x18
 #define OFF_PED_CURWEAPON  0x5bc  /* int8 slot index (CPed::SetCurrentWeapon) */
 
+#define OFF_PED_OBJECTIVE  0x1b0  /* CPed::WarpPedIntoCar: ldr w8,[x19,#0x1b0]; 0xe passenger, 0xf driver */
+#define OBJ_ENTER_AS_PASSENGER 0xe
+#define OBJ_ENTER_AS_DRIVER    0xf
+#define OFF_PED_VEHICLE2   0x1c0  /* WarpPedIntoCar: str x20,[x19,#0x1c0] + RegisterReference */
+#define OFF_PLAYER_WANTED  0x698  /* CPlayerPed::SetWantedLevel: ldr x0,[x0,#0x698] (CWanted*) */
+#define OFF_WANTED_LEVEL   0x18   /* CWanted::SetWantedLevel: str w11,[x0,#0x18] */
+#define WEAPON_OFF_STATE   0x04   /* CWeapon: type +0, state +4 (1 = firing), clip +8, total ammo +0xc */
+#define WEAPON_OFF_AMMO    0x0c   /* CPed::SetAmmo: str w2,[x8,#0x48c] (0x480 + 0xc) */
+#define WEAPONINFO_MODEL   0x4c   /* CPed::SetCurrentWeapon: ldr w22,[GetWeaponInfo(),#0x4c] */
+#define PED_STATE_DRIVING  0x2c   /* WarpPedIntoCar: mov w9,#0x2c; str w9,[x19,#0x2dc] */
 #define PED_STATE_DIE      0x30   /* CPed::SetDie: orr w8,wzr,#0x30 */
 #define PED_STATE_DEAD     0x31   /* CPed::SetDead: mov w8,#0x31 */
 #define PEDTYPE_CIVMALE    4
@@ -47,6 +57,50 @@
 #define PED_VTBL_SLOTS        20
 #define VSLOT_PROCESSCONTROL  9
 #define VSLOT_SETMOVEANIM     19
+
+/* ---- CVehicle (pool entry 0x6c0: CPools::GetVehicle: mov w10,#0x6c0) ------- */
+#define VEH_POOL_STRIDE    0x6c0
+#define OFF_PHYS_TURNSPEED 0xa8   /* right after m_vecMoveSpeed (+0x9c) */
+#define OFF_VEH_DRIVER     0x220  /* CVehicle::RemoveDriver: str xzr,[x0,#0x220] */
+#define OFF_VEH_PASSENGERS 0x228  /* WarpPedIntoCar: free seat search 0x228..0x240 */
+#define VEH_MAX_PASSENGERS 4
+#define OFF_VEH_CREATEDBY  0x29c  /* CVehicle::CVehicle(u8): strb w20,[x19,#0x29c] */
+#define OFF_VEH_HEALTH     0x2a8  /* CVehicle::CVehicle: str 1000.0,[x19,#0x2a8] */
+#define OFF_VEH_DOORLOCK   0x2d0  /* CVehicle::CanPedOpenLocks: ldr w8,[x19,#0x2d0] */
+#define OFF_VEH_TYPE       0x330  /* WarpPedIntoCar: ldr w8,[x20,#0x330]; 1 = boat */
+#define OFF_VEH_COLOUR     0x218  /* CAutomobile ctor: ChooseVehicleColour(x19+0x218, x19+0x219) */
+#define VEH_TYPE_CAR       0
+#define VEH_TYPE_BOAT      1
+#define CARLOCK_LOCKED     2
+#define CREATED_BY_MISSION_VEH 2
+/* entity status = bits 3..7 of the byte at +0x64 (WarpPedIntoCar: orr #0x18 = PHYSICS) */
+#define STATUS_PLAYER      0
+#define STATUS_PHYSICS     3
+#define STATUS_ABANDONED   4
+#define STATUS_WRECKED     5
+static inline int ent_status(void *e) { return (*((uint8_t *)e + 0x64) >> 3) & 0x1f; }
+static inline void ent_set_status(void *e, int st)
+{
+    uint8_t *b = (uint8_t *)e + 0x64;
+    *b = (uint8_t)((*b & 0x07) | (st << 3));
+}
+
+/* ---- camera (CCamera::Process: Cams at +0x1b0, stride 0x1b8, ActiveCam byte +0x82) */
+#define OFF_CAMERA_CAMS    0x1b0
+#define CCAM_STRIDE        0x1b8
+#define OFF_CAMERA_ACTIVE  0x82
+#define OFF_CCAM_MODE      0x0c   /* CCam::Process: ldrsh w8,[x19,#0xc] */
+#define OFF_CCAM_FOV       0xb0   /* Process_FollowPedWithMouse: str 70.0,[x19,#0xb0] */
+#define OFF_CCAM_FRONT     0x140  /* Process_Cam_On_A_String: Front, then Source, ..., Up +0x164 */
+#define OFF_CCAM_SOURCE    0x14c
+#define CAM_MODE_BEHINDCAR 3      /* jump table in CCam::Process */
+#define CAM_MODE_FOLLOWPED 4
+#define CAM_MODE_STRING    18
+
+/* GTA III weapon types that are not "the attacker shot/hit you" */
+#define WEAPON_RAMMEDBYCAR 15
+#define WEAPON_RUNOVERBYCAR 16
+#define WEAPON_EXPLOSION   17
 
 #define FLD(p, off, T) (*(T *)((uint8_t *)(p) + (off)))
 
@@ -106,6 +160,30 @@ typedef struct {
     int    (*OS_ScreenGetWidth)(void);
     int    (*OS_ScreenGetHeight)(void);
     void  **vtbl_CCivilianPed;   /* _ZTV12CCivilianPed (points at offset-to-top) */
+
+    /* ---- vehicles / combat (0.5.0) ---- */
+    void  *(*CVehicle_new)(unsigned long);
+    void   (*CAutomobile_ctor)(void *self, int model, uint8_t createdBy);
+    void   (*CBoat_ctor)(void *self, int model, uint8_t createdBy);
+    void   (*CAutomobile_BlowUpCar)(void *self, void *culprit);
+    void   (*CBoat_BlowUpCar)(void *self, void *culprit);
+    void   (*CPed_WarpPedIntoCar)(void *ped, void *veh);
+    void   (*CEntity_PruneReferences)(void *ent);
+    int    (*CPed_GiveWeapon)(void *ped, int type, unsigned ammo);
+    void   (*CPed_SetCurrentWeapon)(void *ped, int slot);
+    void   (*CPed_ClearWeapons)(void *ped);
+    uint8_t *(*CWeaponInfo_GetWeaponInfo)(int type);
+    uint8_t (*CWeapon_Fire)(void *weapon, void *shooter, float *target);
+    uint8_t (*CPed_InflictDamage)(void *ped, void *by, int weapon, float dmg, int piece, uint8_t dir);
+    int    (*CTheCarGenerators_CreateCarGenerator)(float x, float y, float z, float angle, int model,
+                                                   short c1, short c2, uint8_t force, uint8_t alarm,
+                                                   uint8_t lock, uint16_t minDelay, uint16_t maxDelay);
+    uint8_t *CTheCarGenerators_CarGeneratorArray;   /* stride 0x48 */
+    int     *CTheCarGenerators_NumOfCarGenerators;
+    void   (*CCarGenerator_SwitchOn)(void *gen);
+    void   **vtbl_CAutomobile;
+    void   **vtbl_CBoat;
+    void   **CPools_ms_pVehiclePool;
 
     /* ---- autostart + modern camera ---- */
     void   (*CMenuManager_DoSettingsBeforeStartingAGame)(void *menu);
@@ -179,6 +257,35 @@ static inline int model_loaded(int mi)
 {
     extern game_fns G;
     return G.CStreaming_ms_aInfoForModel[mi * STREAMINFO_STRIDE + STREAMINFO_LOADSTATE] == 1;
+}
+
+static inline int game_load_model(int mi)
+{
+    extern game_fns G;
+    if (mi <= 0)
+        return 0;
+    if (!model_loaded(mi)) {
+        G.CStreaming_RequestModel(mi, STREAMFLAGS_KEEP);
+        G.CStreaming_LoadAllRequestedModels(0);
+    }
+    return model_loaded(mi);
+}
+
+/* give a weapon with its model streamed in first (a missing model crashes on
+ * SetCurrentWeapon); returns 0 if the model would not load */
+static inline int game_give_weapon(void *ped, int type, unsigned ammo, int select)
+{
+    extern game_fns G;
+    if (type <= 0 || type > 12)
+        return 0;
+    uint8_t *wi = G.CWeaponInfo_GetWeaponInfo(type);
+    int mi = wi ? *(int *)(wi + WEAPONINFO_MODEL) : -1;
+    if (mi > 0 && !game_load_model(mi))
+        return 0;
+    G.CPed_GiveWeapon(ped, type, ammo);
+    if (select)
+        G.CPed_SetCurrentWeapon(ped, type);      /* slot index == weapon type in GTA III */
+    return 1;
 }
 
 #define MARKERTYPE_CYLINDER 4

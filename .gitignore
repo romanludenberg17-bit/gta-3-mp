@@ -6,3 +6,4 @@ tools/cache/
 __pycache__/
 server/gamemodes/rp/data/*.lua
 server/gamemodes/rp/data/*.tmp
+client/assets/

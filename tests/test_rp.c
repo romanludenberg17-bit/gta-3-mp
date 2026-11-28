@@ -38,6 +38,7 @@ static int markers[512], marker_color[512];
 static int gametexts;
 static int pos_set;
 static int skin = -1;
+static int weapons_reset, weapon_given[16];
 
 static void on_rpc(const uint8_t *d, size_t n)
 {
@@ -75,6 +76,15 @@ static void on_rpc(const uint8_t *d, size_t n)
     case RPC_S_SKIN:
         skin = rpc_ru16(&r);
         break;
+    case RPC_S_RESET_WEAPONS:
+        weapons_reset++;
+        memset(weapon_given, 0, sizeof weapon_given);
+        break;
+    case RPC_S_WEAPON: {
+        int w = rpc_ru8(&r), a = rpc_ru16(&r);
+        if (w < 16) weapon_given[w] += a;
+        break;
+    }
     }
 }
 
@@ -275,6 +285,31 @@ int main(int argc, char **argv)
     WAIT(chat_has("[Триады] Новичок Tester: test"), 2000);
     CHECK(chat_has("[Триады] Новичок Tester: test"));
     printf("  gang: OK\n");
+
+    /* ---- DM: death drops 10% of the money and half of the ammo ---- */
+    {
+        int32_t m0 = money;
+        rpc_w w;
+        rpc_begin(&w, RPC_C_DEATH);
+        rpc_u8(&w, 0xFF);                        /* nobody */
+        rpc_u8(&w, 0xFF);
+        rpc_u8(&w, 1);
+        rpc_u8(&w, 2);                           /* pistol, 40 rounds */
+        rpc_u16(&w, 40);
+        mpn_send_rpc(w.buf, w.n);
+        WAIT(markers[350], 2000);
+        CHECK(markers[350] && money == m0 - m0 / 10);
+        CHECK(weapons_reset == 1 && weapon_given[2] == 20);   /* half stays */
+        CHECK(chat_has("погиб"));
+        marker(350, 1);                          /* pick it up */
+        WAIT(!markers[350], 2000);
+        CHECK(!markers[350] && money == m0 && weapon_given[2] == 40);
+        mpn_send_chat("/top");
+        last_dialog = -1;
+        WAIT(last_dialog == 99, 2000);
+        CHECK(last_dialog == 99);
+        printf("  DM death drop + pickup + /top: OK\n");
+    }
 
     /* ---- PayDay: +100 gang salary -50 house tax ---- */
     before = money;

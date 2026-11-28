@@ -22,6 +22,8 @@ void        srv_kick(int id, const char *reason);
 void        srv_set_role(int id, int role);    /* MP_ROLE_*, shown in the roster */
 void        srv_set_world(int id, int world);  /* players only see others in the same world */
 int         srv_world(int id);
+/* weapons the player carried when it last died (RPC_C_DEATH) */
+int         srv_death_weapons(int id, uint8_t *weapon, uint16_t *ammo, int max);
 
 /* global markers: kept by the core and sent to every player that joins */
 int         srv_marker_set(int marker_id, float x, float y, float z, float radius,
@@ -37,7 +39,8 @@ int  script_on_text(int id, const char *text);      /* returns 1 to broadcast */
 void script_on_command(int id, const char *cmd);
 void script_on_dialog(int id, int dialog, int button, int item, const char *input);
 void script_on_marker(int id, int marker, int entered);
-void script_on_death(int id);
+void script_on_death(int id, int killer, int weapon);
+int  script_on_damage(int victim, int attacker, int weapon, float amount); /* 0 = block */
 void script_on_spawn(int id);
 void script_tick(uint64_t now);
 int  script_on_console(const char *line);          /* returns 1 if handled */

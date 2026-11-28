@@ -45,7 +45,19 @@ local BIZ_TYPES = {
     club    = { title = "Клуб",            income = 400, items = { { "Напиток (+20 HP)", 30, "hp", 20 }, { "Коктейль (+50 HP)", 70, "hp", 50 } } },
     food    = { title = "Ресторан",        income = 300, items = { { "Обед (+40 HP)", 40, "hp", 40 }, { "Полный обед (100 HP)", 90, "hp", 100 } } },
     spray   = { title = "Автомастерская",  income = 350, items = { { "Сбросить розыск", 250, "wanted", 0 } } },
-    ammo    = { title = "Оружейный",       income = 500, items = { { "Бронежилет (100)", 300, "armour", 100 } } },
+    ammo    = { title = "Оружейный",       income = 500, items = {
+        { "Бронежилет (100)", 300, "armour", 100 },
+        { "Бита", 100, "weapon", 1, 1 },
+        { "Пистолет + 60 патронов", 400, "weapon", 2, 60 },
+        { "Узи + 150 патронов", 900, "weapon", 3, 150 },
+        { "Дробовик + 30 патронов", 1200, "weapon", 4, 30 },
+        { "АК-47 + 120 патронов", 2500, "weapon", 5, 120 },
+        { "М16 + 120 патронов", 3500, "weapon", 6, 120 },
+        { "Снайперка + 20 патронов", 5000, "weapon", 7, 20 },
+        { "Коктейль Молотова x5", 600, "weapon", 10, 5 },
+        { "Гранаты x5", 1500, "weapon", 11, 5 },
+        { "Гранатомёт + 3 ракеты", 12000, "weapon", 8, 3 },
+    } },
     bomb    = { title = "Мастерская",      income = 450, items = { { "Бронежилет (50)", 150, "armour", 50 } } },
     clothes = { title = "Магазин одежды",  income = 600, items = {} },      -- sells skins
 }
@@ -82,6 +94,14 @@ local JOB = {
 local M_JOB, M_HOUSE, M_BIZ, M_GANG, M_DELIVERY = 50, 100, 200, 300, 400
 local SPRITE_SAVE, SPRITE_WEAPON, SPRITE_SPRAY, SPRITE_BOMB = 17, 20, 18, 2
 local M_GPS, M_INT_EXIT, M_INT_MENU = 401, 402, 403
+local M_DROP, M_DROP_N = 350, 40          -- death drops (pickups), global 350..389
+local MARKER_AUTO = 4                     -- protocol MARKER_FLAG_AUTO
+local drops = {}                          -- [slot] = { money, weapons = {{w, a}}, until_ms }
+local drop_take, show_top                 -- defined in the DM section
+
+local WEAPON_NAMES = { [0] = "кулаки", "бита", "пистолет", "узи", "дробовик", "АК-47", "М16",
+    "снайперка", "гранатомёт", "огнемёт", "молотов", "граната", "детонатор",
+    [15] = "машина", [16] = "машина", [17] = "взрыв", [18] = "узи из машины" }
 
 -- dialog ids
 local D = {
@@ -530,6 +550,8 @@ local function buy_from_shop(id, i, item)
         SetPlayerHealth(id, GetPlayerHealth(id) or 100, math.max(ar or 0, it[4]))
     elseif it[3] == "wanted" then
         SetPlayerWanted(id, 0)
+    elseif it[3] == "weapon" then
+        GivePlayerWeapon(id, it[4], it[5])
     end
     util.msg(id, C.GREEN, "Покупка: " .. it[1])
 end
@@ -677,21 +699,26 @@ end
 -- ======================================================================
 -- menus
 -- ======================================================================
+local function kd(a)
+    local k, d = a.kills or 0, a.deaths or 0
+    return string.format("%d / %d (K/D %.2f)", k, d, d > 0 and k / d or k)
+end
+
 local function show_stats(id)
     local a = acc(id)
     local g = gang_of(a)
     local own_biz
     for _, b in ipairs(businesses) do if b.owner == a.name then own_biz = b.name end end
     ShowPlayerDialog(id, D.STATS, 0, "Статистика " .. a.name, string.format(
-        "Деньги: %s\nВремя в игре: %d мин.\nДом: %s\nБизнес: %s\nБанда: %s\nКурьер: навык %d, доставок %d\nАдмин: %d",
-        util.money(a.money), a.minutes or 0,
+        "Деньги: %s\nУбийства / смерти: %s\nВремя в игре: %d мин.\nДом: %s\nБизнес: %s\nБанда: %s\nКурьер: навык %d, доставок %d\nАдмин: %d",
+        util.money(a.money), kd(a), a.minutes or 0,
         (a.house and houses[a.house] and houses[a.house].owner == a.name) and houses[a.house].name or "нет",
         own_biz or "нет", g and (g.name .. " — " .. GANG_RANKS[a.gang_rank or 1]) or "нет",
         a.job_skill or 0, a.deliveries or 0, a.admin or 0), "OK", "")
 end
 
 local HELP = [[Основное:
-/menu — меню игрока   /stats — статистика
+/menu — меню игрока   /stats — статистика   /top — топ убийц
 /pay [id] [сумма] — передать деньги
 /me [действие]   /b [текст] — OOC-чат
 /f [текст] — чат банды   /gang — инфо о банде
@@ -780,6 +807,7 @@ local cmds, admin_cmds = {}, {}
 cmds.help = function(id) ShowPlayerDialog(id, D.HELP, 0, "Помощь", HELP, "OK", "") end
 cmds.menu = show_menu
 cmds.stats = show_stats
+cmds.top = function(id) show_top(id) end
 cmds.spawn = show_spawn
 cmds.gang = gang_info
 cmds.me = function(id, args, raw)
@@ -920,6 +948,12 @@ function OnGameModeInit()
         util.dirty("accounts")
     end)
     util.every(5000, function() util.flush(false) end)
+    util.every(5000, function()
+        local now = GetTickCount()
+        for slot, d in pairs(drops) do
+            if now > d.until_ms then drops[slot] = nil; DestroyMarker(M_DROP + slot) end
+        end
+    end)
     print("RP mode: " .. #houses .. " houses, " .. #businesses .. " businesses, " .. #GANGS .. " gangs")
 end
 
@@ -1172,7 +1206,8 @@ end
 
 function OnPlayerEnterMarker(id, m)
     if not acc(id) then return end
-    if m == M_JOB then job_menu(id)
+    if m >= M_DROP and m < M_DROP + M_DROP_N then drop_take(id, m - M_DROP)
+    elseif m == M_JOB then job_menu(id)
     elseif m == M_DELIVERY then if P[id].delivery then job_delivered(id) end
     elseif m == M_INT_EXIT then leave_house(id, true)
     elseif m == M_INT_MENU then house_inside_menu(id)
@@ -1186,15 +1221,95 @@ function OnPlayerEnterMarker(id, m)
     end
 end
 
-function OnPlayerDeath(id)
+-- ======================================================================
+-- DM: kills, deaths, drops (10% of the money + part of the weapons)
+-- ======================================================================
+
+local function drop_create(x, y, z, money, weapons)
+    local slot
+    for i = 0, M_DROP_N - 1 do if not drops[i] then slot = i break end end
+    if not slot then           -- all busy: reuse the oldest
+        slot = 0
+        for i = 1, M_DROP_N - 1 do if drops[i].until_ms < drops[slot].until_ms then slot = i end end
+    end
+    drops[slot] = { money = money, weapons = weapons, until_ms = GetTickCount() + 90000 }
+    CreateMarker(M_DROP + slot, x, y, z, 1.2, 1, 0, MARKER_AUTO + 2)   -- green, no radar blip
+end
+
+drop_take = function(id, slot)
+    local d = drops[slot]
+    if not d then return end
+    drops[slot] = nil
+    DestroyMarker(M_DROP + slot)
+    local parts = {}
+    if d.money > 0 then
+        give_money(id, d.money)
+        parts[#parts + 1] = util.money(d.money)
+    end
+    for _, w in ipairs(d.weapons) do
+        GivePlayerWeapon(id, w[1], w[2])
+        parts[#parts + 1] = (WEAPON_NAMES[w[1]] or ("оружие " .. w[1])) .. " (" .. w[2] .. ")"
+    end
+    if #parts > 0 then GameText(id, "Подобрано: " .. table.concat(parts, ", "), 3000, 1) end
+end
+
+function OnPlayerDamage(victim, attacker, weapon, amount)
+    if not acc(victim) or not acc(attacker) then return false end   -- not logged in yet
+    if P[victim].inside or P[attacker].inside then return false end  -- no fights in interiors
+    return true
+end
+
+function OnPlayerDeath(id, killer, weapon)
     local a = acc(id)
     if not a then return end
-    local loss = math.min(a.money, 100)
-    if loss > 0 then
-        give_money(id, -loss)
-        util.msg(id, C.RED, "Вы погибли. Лечение стоило " .. util.money(loss))
+    a.deaths = (a.deaths or 0) + 1
+    -- the drop: 10% of the money and half of the ammo of every weapon
+    local x, y, z = GetPlayerPos(id)
+    local cash = math.floor(a.money * 0.10)
+    if cash > 0 then give_money(id, -cash) end
+    local weapons = {}
+    for _, w in ipairs(GetPlayerDeathWeapons(id)) do
+        local half = math.floor(w[2] / 2)
+        if w[1] >= 1 and w[1] <= 11 and half > 0 then weapons[#weapons + 1] = { w[1], half } end
     end
+    if x and (cash > 0 or #weapons > 0) then drop_create(x, y, z, cash, weapons) end
+    ResetPlayerWeapons(id)
+    for _, w in ipairs(GetPlayerDeathWeapons(id)) do      -- the other half stays
+        local keep = w[2] - math.floor(w[2] / 2)
+        if w[1] >= 1 and w[1] <= 11 and keep > 0 then GivePlayerWeapon(id, w[1], keep) end
+    end
+    local k = killer >= 0 and acc(killer)
+    if k then
+        k.kills = (k.kills or 0) + 1
+        P[killer].streak = (P[killer].streak or 0) + 1
+        local wn = WEAPON_NAMES[weapon] or "?"
+        SendClientMessageToAll(C.RED, string.format("☠ %s убил %s (%s)", k.name, a.name, wn))
+        GameText(killer, "Убийство: " .. a.name, 2000, 1)
+        if P[killer].streak == 3 or P[killer].streak == 5 or P[killer].streak == 10 then
+            SendClientMessageToAll(C.YELLOW, string.format("🔥 %s: серия из %d убийств!", k.name, P[killer].streak))
+        end
+    else
+        SendClientMessageToAll(C.GREY or C.WHITE, "☠ " .. a.name .. " погиб")
+    end
+    P[id].streak = 0
+    util.msg(id, C.RED, "Вы погибли" .. (cash > 0 and (" и выронили " .. util.money(cash)) or "")
+        .. ". Статистика: " .. kd(a))
+    util.dirty("accounts")
     apply_spawn(id, false)
+end
+
+show_top = function(id)
+    local list = {}
+    for _, a in pairs(accounts) do
+        if (a.kills or 0) > 0 then list[#list + 1] = a end
+    end
+    table.sort(list, function(x, y) return (x.kills or 0) > (y.kills or 0) end)
+    local rows = {}
+    for i = 1, math.min(10, #list) do
+        rows[#rows + 1] = string.format("%d. %s\t%s", i, list[i].name, kd(list[i]))
+    end
+    if #rows == 0 then rows[1] = "Пока никто никого не убил\t" end
+    ShowPlayerDialog(id, D.NONE, 2, "Топ убийц", table.concat(rows, "\n"), "", "Закрыть")
 end
 
 function OnPlayerSpawn(id)

@@ -23,7 +23,14 @@
  *   OnPlayerText(id, text) -> false blocks the message   OnPlayerCommand(id, cmdtext)
  *   OnDialogResponse(id, dialogid, response, listitem, inputtext)
  *   OnPlayerEnterMarker(id, markerid)  OnPlayerLeaveMarker(id, markerid)
- *   OnPlayerDeath(id)  OnPlayerSpawn(id)  OnConsoleCommand(line) -> true if handled
+ *   OnPlayerDeath(id, killerid, weapon)  (killerid -1 = nobody)   OnPlayerSpawn(id)
+ *   OnPlayerDamage(victim, attacker, weapon, amount) -> false blocks the hit
+ *   OnConsoleCommand(line) -> true if handled
+ * Combat natives:
+ *   GivePlayerWeapon(id, weapon, ammo)  ResetPlayerWeapons(id)  GetPlayerWeapon(id) -> weapon, ammo
+ *   GetPlayerWanted(id)  GetPlayerVehicle(id) -> model (0 = on foot), passenger(bool)
+ *   GetPlayerDeathWeapons(id) -> { {weapon, ammo}, ... } carried at the last death
+ *   CreateMarker(..., flags = 4): a pickup everybody can walk into (no action button)
  */
 #include "server.h"
 
@@ -309,6 +316,67 @@ static int l_GetPlayerHealth(lua_State *l)
     return 2;
 }
 
+static int l_GivePlayerWeapon(lua_State *l)
+{
+    rpc_w w;
+    rpc_begin(&w, RPC_S_WEAPON);
+    rpc_u8(&w, (uint8_t)luaL_checkinteger(l, 2));
+    lua_Integer a = luaL_optinteger(l, 3, 100);
+    rpc_u16(&w, (uint16_t)(a < 0 ? 0 : a > 65535 ? 65535 : a));
+    srv_rpc(pid(l, 1), w.buf, w.n);
+    return 0;
+}
+
+static int l_ResetPlayerWeapons(lua_State *l)
+{
+    uint8_t b = RPC_S_RESET_WEAPONS;
+    srv_rpc(pid(l, 1), &b, 1);
+    return 0;
+}
+
+static int l_GetPlayerWeapon(lua_State *l)
+{
+    const mp_state *s = srv_state(pid(l, 1));
+    if (!s)
+        return 0;
+    lua_pushinteger(l, s->weapon);
+    lua_pushinteger(l, s->ammo);
+    return 2;
+}
+
+static int l_GetPlayerWanted(lua_State *l)
+{
+    const mp_state *s = srv_state(pid(l, 1));
+    lua_pushinteger(l, s ? s->wanted : 0);
+    return 1;
+}
+
+static int l_GetPlayerVehicle(lua_State *l)
+{
+    const mp_state *s = srv_state(pid(l, 1));
+    int in = s && (s->flags & MP_FLAG_IN_VEHICLE);
+    lua_pushinteger(l, in ? s->veh_model : 0);
+    lua_pushboolean(l, in && (s->flags & MP_FLAG_PASSENGER));
+    return 2;
+}
+
+static int l_GetPlayerDeathWeapons(lua_State *l)
+{
+    uint8_t wt[13];
+    uint16_t am[13];
+    int n = srv_death_weapons(pid(l, 1), wt, am, 13);
+    lua_createtable(l, n, 0);
+    for (int i = 0; i < n; i++) {
+        lua_createtable(l, 2, 0);
+        lua_pushinteger(l, wt[i]);
+        lua_rawseti(l, -2, 1);
+        lua_pushinteger(l, am[i]);
+        lua_rawseti(l, -2, 2);
+        lua_rawseti(l, -2, i + 1);
+    }
+    return 1;
+}
+
 static int l_GetMaxPlayers(lua_State *l)
 {
     lua_pushinteger(l, srv_max_players());
@@ -385,6 +453,12 @@ static const luaL_Reg NATIVES[] = {
     {"GetPlayerPos", l_GetPlayerPos},
     {"GetPlayerHealth", l_GetPlayerHealth},
     {"GetMaxPlayers", l_GetMaxPlayers},
+    {"GivePlayerWeapon", l_GivePlayerWeapon},
+    {"ResetPlayerWeapons", l_ResetPlayerWeapons},
+    {"GetPlayerWeapon", l_GetPlayerWeapon},
+    {"GetPlayerWanted", l_GetPlayerWanted},
+    {"GetPlayerVehicle", l_GetPlayerVehicle},
+    {"GetPlayerDeathWeapons", l_GetPlayerDeathWeapons},
     {"GetTickCount", l_GetTickCount},
     {"Kick", l_Kick},
     {"Hash", l_Hash},
@@ -534,12 +608,25 @@ void script_on_marker(int id, int marker, int entered)
     }
 }
 
-void script_on_death(int id)
+void script_on_death(int id, int killer, int weapon)
 {
     if (get_cb("OnPlayerDeath")) {
         lua_pushinteger(L, id);
-        call_cb("OnPlayerDeath", 1, 0);
+        lua_pushinteger(L, killer);
+        lua_pushinteger(L, weapon);
+        call_cb("OnPlayerDeath", 3, 0);
     }
+}
+
+int script_on_damage(int victim, int attacker, int weapon, float amount)
+{
+    if (!get_cb("OnPlayerDamage"))
+        return 1;
+    lua_pushinteger(L, victim);
+    lua_pushinteger(L, attacker);
+    lua_pushinteger(L, weapon);
+    lua_pushnumber(L, amount);
+    return call_cb("OnPlayerDamage", 4, 1);
 }
 
 void script_on_spawn(int id)

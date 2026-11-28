@@ -18,15 +18,20 @@
 
 #include "protocol.h"
 
-#define REL_QUEUE      96
+#define REL_QUEUE      256
 #define REL_WINDOW     16
 #define REL_RESEND_MS  150
 
+/* Big RPCs are split into fragments of at most GTA3MP_REL_FRAG bytes (mobile
+ * networks silently drop UDP packets near 1500 bytes); a fragment's len has
+ * REL_MORE set when more fragments of the same RPC follow. */
+#define REL_MORE       0x8000
+
 typedef struct {
     uint32_t seq;
-    uint16_t len;
+    uint16_t len;           /* incl. REL_MORE */
     uint64_t next;          /* next (re)send time */
-    uint8_t  data[GTA3MP_REL_PAYLOAD];
+    uint8_t  data[GTA3MP_REL_FRAG];
 } rel_msg;
 
 typedef struct {
@@ -37,6 +42,9 @@ typedef struct {
     /* receiving side */
     uint32_t expected;      /* next seq to deliver */
     int      overflow;      /* messages dropped because the queue was full */
+    size_t   asm_len;       /* reassembly of a fragmented RPC */
+    int      asm_bad;
+    uint8_t  asm_buf[GTA3MP_REL_PAYLOAD];
 } rel_chan;
 
 static inline void rel_reset(rel_chan *c)
@@ -45,6 +53,8 @@ static inline void rel_reset(rel_chan *c)
     c->n = 0;
     c->expected = 1;
     c->overflow = 0;
+    c->asm_len = 0;
+    c->asm_bad = 0;
 }
 
 /* queue a message; returns 0, or -1 if the queue is full or it is too big */
@@ -52,15 +62,22 @@ static inline int rel_send(rel_chan *c, const void *data, size_t len)
 {
     if (len == 0 || len > GTA3MP_REL_PAYLOAD)
         return -1;
-    if (c->n == REL_QUEUE) {
+    int frags = (int)((len + GTA3MP_REL_FRAG - 1) / GTA3MP_REL_FRAG);
+    if (c->n + frags > REL_QUEUE) {
         c->overflow++;
         return -1;
     }
-    rel_msg *m = &c->q[c->n++];
-    m->seq = ++c->next_seq;
-    m->len = (uint16_t)len;
-    m->next = 0;
-    memcpy(m->data, data, len);
+    const uint8_t *src = (const uint8_t *)data;
+    for (int f = 0; f < frags; f++) {
+        size_t part = len - (size_t)f * GTA3MP_REL_FRAG;
+        if (part > GTA3MP_REL_FRAG)
+            part = GTA3MP_REL_FRAG;
+        rel_msg *m = &c->q[c->n++];
+        m->seq = ++c->next_seq;
+        m->len = (uint16_t)(part | (f + 1 < frags ? REL_MORE : 0));
+        m->next = 0;
+        memcpy(m->data, src + (size_t)f * GTA3MP_REL_FRAG, part);
+    }
     return 0;
 }
 
@@ -74,10 +91,11 @@ static inline void rel_pump(rel_chan *c, uint64_t now, uint8_t type,
             continue;
         pkt_rel p;
         mp_hdr_init(&p.h, type);
+        size_t l = m->len & ~REL_MORE;
         p.seq = m->seq;
         p.len = m->len;
-        memcpy(p.data, m->data, m->len);
-        emit(ctx, &p, REL_PKT_SIZE(m->len));
+        memcpy(p.data, m->data, l);
+        emit(ctx, &p, REL_PKT_SIZE(l));
         m->next = now + REL_RESEND_MS;
     }
 }
@@ -93,18 +111,32 @@ static inline void rel_on_ack(rel_chan *c, uint32_t ack)
     }
 }
 
-/* validate an incoming PKT_*_REL; returns 1 = deliver now, 0 = ignore (ack anyway) */
+/* validate an incoming PKT_*_REL; returns 1 = a complete RPC is ready in
+ * data/len, 0 = nothing to deliver (ack anyway) */
 static inline int rel_accept(rel_chan *c, const void *buf, size_t n, const uint8_t **data, size_t *len)
 {
     const pkt_rel *p = (const pkt_rel *)buf;
-    if (n < REL_PKT_SIZE(1) || p->len == 0 || p->len > GTA3MP_REL_PAYLOAD || n < REL_PKT_SIZE(p->len))
+    if (n < REL_PKT_SIZE(1))
+        return 0;
+    size_t l = p->len & ~REL_MORE;
+    if (l == 0 || l > GTA3MP_REL_FRAG || n < REL_PKT_SIZE(l))
         return 0;
     if (p->seq != c->expected)
         return 0;
     c->expected++;
-    *data = p->data;
-    *len = p->len;
-    return 1;
+    if (c->asm_len + l > sizeof c->asm_buf)
+        c->asm_bad = 1;
+    else
+        memcpy(c->asm_buf + c->asm_len, p->data, l);
+    c->asm_len += l;
+    if (p->len & REL_MORE)
+        return 0;
+    int bad = c->asm_bad;
+    *data = c->asm_buf;
+    *len = c->asm_len;
+    c->asm_len = 0;
+    c->asm_bad = 0;
+    return !bad;
 }
 
 static inline uint32_t rel_ack_value(const rel_chan *c)
