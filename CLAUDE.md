@@ -3,7 +3,7 @@
 ## 1. Overview
 Multiplayer mod for **GTA III Android v1.9, arm64-v8a** (`libR1.so`, War Drum port), built like
 SA-MP Mobile: our `libgta3mp.so` is injected into the user's APK, hooks the game and talks to our
-UDP server. Current version **0.5.8** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
+UDP server. Current version **0.5.9** (RP + DM game mode in Lua, vehicle/passenger/damage/weapon/wanted sync,
 skins shop, house interiors, roles, custom overlay UI, 3D markers, autostart, swipe camera).
 - The user communicates in **Russian** and expects a built, signed, ready-to-install APK.
   After every change bump `VERSION_NAME` in `build.py` **and** `MP.VERSION` in `MP.java`.
@@ -163,7 +163,10 @@ AOSP testkey into `tools/cache/` (git-ignored).
    only finger) at the moment of the claim; taps/holds on game buttons are untouched.
    0.5.7: a finger that is NOT on a game button/HUD element becomes the look finger at once
    (`nativeGameButtonAt` -> `Touchscreen::GetButtonAt/GetHUDElementAt(&GTouchscreen, x, y)`,
-   32 = none; GTouchscreen is a static object); drag-to-claim stays as the fallback.
+   32 = none). `GTouchscreen` is a `Touchscreen*` (HandleExit: `ldr x19,[x20]; delete`) — 0.5.8
+   passed its address as `this` and crashed in GetButtonAt. A crash there sets pref
+   `button_probe` = 0 (drag-to-claim fallback). Java warns about the server version only when
+   the 0.x line differs.
 31. **Nicks**: `mp_nick_bad_word()` (shared/protocol.h, leetspeak-normalised) -> `DENY_NICK_WORD`;
    Java explains refusals in Russian (`nativeConnState` = status*100 + reason, `nativeNickCheck`).
    Aiming: CHairMult is set to the screen centre while aiming (`aim_mult`), camera only shifted to

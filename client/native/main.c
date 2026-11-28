@@ -2103,18 +2103,29 @@ JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeConnState(JNIEnv *env, jclass cl
 /* is there a game touch button or HUD element (weapon icon, radar...) at x, y (pixels)? */
 static int (*Touchscreen_GetButtonAt)(void *ts, float x, float y);
 static int (*Touchscreen_GetHUDElementAt)(void *ts, float x, float y);
-static void *g_touchscreen;
+static void **g_touchscreen;            /* &GTouchscreen: a Touchscreen* (HandleExit: ldr x19,[x20]; delete) */
+static volatile int g_probe_buttons = 1;
+JNIEXPORT void JNICALL Java_com_gta3mp_MP_nativeSetButtonProbe(JNIEnv *env, jclass cls, jint on)
+{
+    (void)env;
+    (void)cls;
+    g_probe_buttons = on;
+}
+
 JNIEXPORT jint JNICALL Java_com_gta3mp_MP_nativeGameButtonAt(JNIEnv *env, jclass cls, jfloat x, jfloat y)
 {
     (void)env;
     (void)cls;
-    if (!g_touchscreen || !Touchscreen_GetButtonAt)
+    if (!g_probe_buttons || !g_touchscreen || !Touchscreen_GetButtonAt || !g_game_running)
         return -1;                       /* unknown: Java falls back to drag-to-look */
-    if (Touchscreen_GetButtonAt(g_touchscreen, x, y) < 32)
-        return 1;
-    if (Touchscreen_GetHUDElementAt && Touchscreen_GetHUDElementAt(g_touchscreen, x, y) < 32)
-        return 1;
-    return 0;
+    void *ts = *g_touchscreen;
+    if (!ts)
+        return -1;
+    STAGE("button_probe");
+    int r = Touchscreen_GetButtonAt(ts, x, y) < 32 ||
+            (Touchscreen_GetHUDElementAt && Touchscreen_GetHUDElementAt(ts, x, y) < 32);
+    STAGE("game");
+    return r;
 }
 
 JNIEXPORT jstring JNICALL Java_com_gta3mp_MP_nativeStatus(JNIEnv *env, jclass cls)
@@ -2427,7 +2438,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
         if (got_hook("_ZN4CPed13InflictDamageEPv11eWeaponTypef14ePedPieceTypesh",
                      (void *)hook_CPed_InflictDamage, (void **)&orig_CPed_InflictDamage) != 0)
             orig_CPed_InflictDamage = G.CPed_InflictDamage;
-        g_touchscreen = dlsym(g_r1, "GTouchscreen");     /* a static Touchscreen object */
+        g_touchscreen = dlsym(g_r1, "GTouchscreen");     /* Touchscreen* */
         *(void **)&Touchscreen_GetButtonAt = dlsym(g_r1, "_ZN11Touchscreen11GetButtonAtEff");
         *(void **)&Touchscreen_GetHUDElementAt = dlsym(g_r1, "_ZN11Touchscreen15GetHUDElementAtEff");
         *(void **)&CMenuManager_RequestFrontEndShutDown =

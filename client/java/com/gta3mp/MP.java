@@ -37,7 +37,7 @@ import java.net.InetAddress;
  * dir; the next start shows it and offers a safe mode (no hooks).
  */
 public final class MP {
-    public static final String VERSION = "0.5.8";
+    public static final String VERSION = "0.5.9";
     private static final String PREFS = "gta3mp";
 
     static native void nativeInit(String filesDir);
@@ -73,6 +73,7 @@ public final class MP {
     static native int nativeAimButton();
     static native void nativeSetAim(int on);
     static native int nativeGameButtonAt(float x, float y);
+    static native void nativeSetButtonProbe(int on);
     static native int nativeNickCheck(String nick);
     static native int nativeConnState();
 
@@ -200,6 +201,12 @@ public final class MP {
                 prefs().edit().putInt("veh_sync", 0).commit();
                 crash = "Синхронизация машин отключена (вылет в её коде). Включить: «Чат» (долгое "
                     + "нажатие) → Управление.\n\n" + crash;
+            }
+            if (crash.indexOf("button_probe") >= 0 || crash.indexOf("GetButtonAt") >= 0
+                    || crash.indexOf("GetHUDElementAt") >= 0) {
+                prefs().edit().putInt("button_probe", 0).commit();
+                crash = "Определение кнопок игры для обзора отключено (вылет), обзор работает "
+                    + "свайпом.\n\n" + crash;
             }
             if (crash.indexOf("stage: autostart") >= 0) {
                 prefs().edit().putInt("autostart", 0).commit();
@@ -462,7 +469,8 @@ public final class MP {
                 int ve = chat.indexOf(')', vi);
                 String sv = ve > vi ? chat.substring(vi + 8, ve) : "";
                 versionWarned = true;
-                if (!sv.equals(VERSION) && !sv.equals("dev"))
+                // the same 0.x line is compatible (client-only fixes do not need a new server)
+                if (!sv.equals("dev") && !minor(sv).equals(minor(VERSION)))
                     toast("GTA3MP: сервер версии " + sv + ", а игра " + VERSION
                         + ". Обновите сервер (новый архив Server-Windows), иначе часть функций не работает.");
             }
@@ -593,6 +601,11 @@ public final class MP {
 
     /** style: 0 message, 1 input, 2 list ("left\tright" rows), 3 password (SA-MP numbering) */
     static long autoLoginAt;
+
+    static String minor(String v) {
+        int a = v.indexOf('.'), b = a < 0 ? -1 : v.indexOf('.', a + 1);
+        return b < 0 ? v : v.substring(0, b);
+    }
     static Button rememberBox;
 
     static String pwKey() {
@@ -776,6 +789,7 @@ public final class MP {
         nativeSetCarFov(p.getFloat("car_fov", 80f));
         nativeSetRemoteFire(p.getInt("remote_fire", 1));
         nativeSetVehSync(p.getInt("veh_sync", 1));
+        nativeSetButtonProbe(p.getInt("button_probe", 1));
     }
 
     /** the game under the camera cut-out too (no black bar), no system bars */
